@@ -31,6 +31,7 @@ window.addEventListener("load", async () => {
   const signInFields = document.getElementById("sign-in-fields");
   const resetRequestFields = document.getElementById("reset-request-fields");
   const resetConfirmFields = document.getElementById("reset-confirm-fields");
+  const verifyFields = document.getElementById("verify-fields");
   const errorBox = document.getElementById("error-message");
   const submitButton = document.getElementById("submit-button");
   const forgotLink = document.getElementById("forgot-password-link");
@@ -79,19 +80,35 @@ window.addEventListener("load", async () => {
     errorBox.textContent = "";
   };
 
-  const showVerification = () => {
-    form.classList.add("hidden");
-    let verification = document.getElementById("clerk-verification");
-    if (!verification) {
-      verification = document.createElement("div");
-      verification.id = "clerk-verification";
-      form.after(verification);
+  // Extra step Clerk asks for (new-device check / 2FA): handled inline, never via Clerk's own <SignIn> UI.
+  let pendingSignIn = null;
+  let verifyStrategy = null;
+  const startVerification = async (attempt) => {
+    const factors = attempt.supportedSecondFactors || [];
+    const factor = ["email_code", "phone_code", "totp"]
+      .map((s) => factors.find((f) => f.strategy === s))
+      .find(Boolean);
+    if (!factor) {
+      console.error("Unsupported Clerk sign-in status:", attempt.status, factors);
+      showError("Beklenmeyen bir adım gerekiyor. Lütfen destek ile iletişime geçin.");
+      return;
     }
-    Clerk.mountSignIn(verification, {
-      routing: "hash",
-      forceRedirectUrl: "/login",
-      signUpUrl: "/sign-up",
-    });
+    verifyStrategy = factor.strategy;
+    pendingSignIn = attempt;
+    if (factor.strategy === "email_code") {
+      pendingSignIn = await attempt.prepareSecondFactor({ strategy: "email_code", emailAddressId: factor.emailAddressId });
+    } else if (factor.strategy === "phone_code") {
+      pendingSignIn = await attempt.prepareSecondFactor({ strategy: "phone_code", phoneNumberId: factor.phoneNumberId });
+    }
+    setStep("verify");
+    showMessage(
+      factor.strategy === "totp"
+        ? "Doğrulama uygulamanızdaki kodu girin."
+        : factor.strategy === "phone_code"
+        ? "Telefonunuza gönderilen doğrulama kodunu girin."
+        : "E-postanıza gönderilen doğrulama kodunu girin.",
+      true
+    );
   };
 
   const startPasswordReset = async (email) => {
@@ -122,10 +139,11 @@ window.addEventListener("load", async () => {
     signInFields.classList.toggle("hidden", step !== "sign-in");
     resetRequestFields.classList.toggle("hidden", step !== "reset-request");
     resetConfirmFields.classList.toggle("hidden", step !== "reset-confirm");
+    verifyFields.classList.toggle("hidden", step !== "verify");
     forgotLink.classList.toggle("hidden", step !== "sign-in");
     backLink.classList.toggle("hidden", step === "sign-in");
     submitButton.textContent =
-      step === "sign-in" ? "Giriş Yap" : step === "reset-request" ? "Kod Gönder" : "Şifreyi Güncelle";
+      step === "sign-in" ? "Giriş Yap" : step === "reset-request" ? "Kod Gönder" : step === "verify" ? "Doğrula" : "Şifreyi Güncelle";
     clearError();
     updateSubmitState();
   };
@@ -155,7 +173,7 @@ window.addEventListener("load", async () => {
         if (signInAttempt.status === "complete") {
           await finishAuth(signInAttempt.createdSessionId);
         } else {
-          showVerification();
+          await startVerification(signInAttempt);
         }
       } else if (form.dataset.step === "reset-request") {
         const email = document.getElementById("reset-email").value.trim();
@@ -171,11 +189,18 @@ window.addEventListener("load", async () => {
         if (attempt.status === "complete") {
           await finishAuth(attempt.createdSessionId);
         } else {
-          showVerification();
+          await startVerification(attempt);
+        }
+      } else if (form.dataset.step === "verify") {
+        const code = document.getElementById("verify-code").value.trim();
+        const attempt = await pendingSignIn.attemptSecondFactor({ strategy: verifyStrategy, code });
+        if (attempt.status === "complete") {
+          await finishAuth(attempt.createdSessionId);
+        } else {
+          showError("Beklenmeyen bir adım gerekiyor. Lütfen destek ile iletişime geçin.");
         }
       }
     } catch (err) {
-      form.classList.remove("hidden");
       const code = err && err.errors && err.errors[0] && err.errors[0].code;
       if (form.dataset.step === "sign-in" && code === "strategy_for_user_invalid") {
         const email = document.getElementById("email").value.trim();

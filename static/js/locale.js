@@ -50,6 +50,11 @@
     "Bu Ayın Kazananı": "This month's winner", "Feedback bırak": "Leave feedback", "Gözlemini yaz": "Write your observation",
   };
   Object.assign(messages, {
+  "Doğrula": "Verify",
+  "E-postanıza gönderilen doğrulama kodunu girin.": "Enter the verification code we sent to your email.",
+  "Telefonunuza gönderilen doğrulama kodunu girin.": "Enter the verification code we sent to your phone.",
+  "Doğrulama uygulamanızdaki kodu girin.": "Enter the code from your authenticator app.",
+  "Beklenmeyen bir adım gerekiyor. Lütfen destek ile iletişime geçin.": "An unexpected step is required. Please contact support.",
   "Hesabınıza erişmek için bilgilerinizi girin": "Enter your details to access your account",
   "Hesap oluşturmak için bilgilerinizi girin": "Enter your details to create an account",
   "Kullanım Koşullarını": "Terms of Use",

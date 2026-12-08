@@ -68,15 +68,27 @@ async function page(name, language = 'en-US') {
     release({ok:true,json:async()=>({ok:true})}); await Promise.all([a,b]);
     dom.window.close();
   }
-  for(const status of ['needs_second_factor','needs_first_factor','needs_new_password']) {
+  for(const status of ['needs_second_factor','needs_client_trust']) {
     const dom=await page('login'),w=dom.window;
-    let mounted=0;
-    w.Clerk={load:async()=>{},isSignedIn:false,client:{signIn:{create:async()=>({status})}},mountSignIn:()=>mounted++};
+    let mounted=0,prepared=null,attempted=null,authorized=0;
+    const attempt={status,supportedSecondFactors:[{strategy:'email_code',emailAddressId:'idn_1'}],
+      prepareSecondFactor:async p=>{prepared=p;return attempt;},
+      attemptSecondFactor:async p=>{attempted=p;return {status:'complete',createdSessionId:'sess_1'};}};
+    w.Clerk={load:async()=>{},isSignedIn:false,client:{signIn:{create:async()=>attempt}},mountSignIn:()=>mounted++,
+      setActive:async()=>{},session:{getToken:async()=>'token'}};
+    w.fetch=async()=>{authorized++;return {ok:true};};
     w.eval(source('login'));w.dispatchEvent(new w.Event('load'));await tick();
     w.document.getElementById('email').value='test@example.com';
     w.document.getElementById('password').value='test-password';
-    w.document.getElementById('sign-in-form').dispatchEvent(new w.Event('submit',{cancelable:true}));await tick();
-    assert.equal(mounted,1,`${status} must show verification, not an unexpected-step error`);
+    const form=w.document.getElementById('sign-in-form');
+    form.dispatchEvent(new w.Event('submit',{cancelable:true}));await tick();
+    assert.equal(mounted,0,`${status} must stay on the custom form, never Clerk's own UI`);
+    assert.equal(form.dataset.step,'verify');
+    assert.equal(JSON.stringify(prepared),JSON.stringify({strategy:'email_code',emailAddressId:'idn_1'}));
+    w.document.getElementById('verify-code').value='123456';
+    form.dispatchEvent(new w.Event('submit',{cancelable:true}));await tick();
+    assert.equal(JSON.stringify(attempted),JSON.stringify({strategy:'email_code',code:'123456'}));
+    assert.equal(authorized,1,'verified sign-in must reach /api/clerk/authorize');
     dom.window.close();
   }
   {
