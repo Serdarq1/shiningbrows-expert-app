@@ -632,6 +632,7 @@ async function loadStudent() {
     document.getElementById("certificate-status").textContent = student.status || "Aktif";
     studentReady = true;
     currentUserRole = student.role || "student";
+    window.SBShowPrices = student.show_prices === true; // server decides (Türkiye-based experts only)
     isGuestUser = currentUserRole === "guest";
     currentUserName = student.name || "";
     studentHasPassword = !!student.has_password;
@@ -831,7 +832,7 @@ async function loadOrderProducts() {
   const products = await fetchJSON("/api/products");
   products.forEach((product) => {
     if (orderCart[product.id]) orderCart[product.id].product = product;
-    const priceText = window.SBLocale?.language === "tr" ? formatPrice(product.price) : "";
+    const priceText = window.SBShowPrices ? formatPrice(product.price) : "";
     const card = document.createElement("div");
     card.className = "rounded-lg border border-gray-200 bg-white p-3 space-y-2 cursor-pointer";
     card.innerHTML = `
@@ -919,7 +920,7 @@ function renderCart() {
   const bonusEl = document.getElementById("order-bonus-info");
   const badgeEl = document.getElementById("order-cart-badge");
   if (totalEl) {
-    totalEl.hidden = window.SBLocale?.language !== "tr";
+    totalEl.hidden = !window.SBShowPrices;
     totalEl.textContent = totalAmount ? formatPrice(totalAmount) : "0 ₺";
   }
   if (badgeEl) {
@@ -949,7 +950,7 @@ function renderCart() {
     return;
   }
   items.forEach((item) => {
-    const priceText = window.SBLocale?.language === "tr" ? formatPrice(item.product.price) : "";
+    const priceText = window.SBShowPrices ? formatPrice(item.product.price) : "";
     const row = document.createElement("div");
     row.className = "flex items-center justify-between rounded-lg bg-gray-50 px-3 py-2 text-sm";
     row.innerHTML = `

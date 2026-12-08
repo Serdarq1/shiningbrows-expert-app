@@ -97,7 +97,7 @@
   <script>
     (function () {
       const price = document.getElementById("product-price");
-      if (window.SBLocale?.language === "tr" && price?.dataset.price && Number.isFinite(Number(price.dataset.price))) {
+      if (price?.dataset.price && Number.isFinite(Number(price.dataset.price))) { // server omits price for non-Türkiye experts
         price.textContent = new Intl.NumberFormat("tr-TR", { style: "currency", currency: "TRY" }).format(Number(price.dataset.price));
         price.hidden = false;
       }

@@ -63,5 +63,28 @@ class ReliabilityTests(unittest.TestCase):
             module.build_storage_url('photo.jpg', 'private')
             self.assertEqual(storage.storage.from_.return_value.create_signed_url.call_count, 2)
 
+    def test_prices_hidden_for_experts_outside_turkiye(self):
+        products = MagicMock()
+        products.table.return_value.select.return_value.execute.return_value.data = [{'id': 1, 'name': 'Henna', 'price': 250}]
+        cases = [
+            ({'id': 1, 'role': 'student', 'country': 'TR', 'phone': '+90 5465330367'}, True),
+            ({'id': 1, 'role': 'student', 'country': 'tr'}, True),
+            ({'id': 1, 'role': 'student', 'country': 'CY', 'phone': '+90 5338123456'}, False),  # KKTC shares +90
+            ({'id': 1, 'role': 'student', 'country': 'DE'}, False),
+            ({'id': 1, 'role': 'student', 'country': None, 'phone': '+90 5465330367'}, False),
+            ({'id': 1, 'role': 'admin', 'country': 'DE'}, True),
+        ]
+        for student, visible in cases:
+            with self.client.session_transaction() as session:
+                session.clear()
+                session['student_id'] = 1
+            with patch.object(module, 'supabase', products), patch.object(module, 'fetch_table', return_value=[student]):
+                self.assertEqual('price' in self.client.get('/api/products').get_json()[0], visible, student)
+                self.assertEqual(self.client.get('/api/student').get_json()['show_prices'], visible, student)
+        with self.client.session_transaction() as session:
+            session.clear()
+        with patch.object(module, 'supabase', products):
+            self.assertNotIn('price', self.client.get('/api/products').get_json()[0], 'signed-out visitors get no prices')
+
 if __name__ == '__main__':
     unittest.main()

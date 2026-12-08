@@ -16,12 +16,13 @@ async function page(name, language = 'en-US') {
   return dom;
 }
 (async () => {
-  for (const language of ['en-US','tr-TR','de-DE']) {
+  // Prices follow the server's show_prices (Türkiye-based expert), never the device language.
+  for (const [language, showPrices] of [['en-US',true],['tr-TR',false],['de-DE',false],['tr-TR',true]]) {
     const dom = await page('dashboard', language), w = dom.window;
     const calls = [];
     w.fetch = async url => {
       calls.push(url);
-      return {ok:true,json:async()=> url === '/api/student' ? {id:123,name:'Test',role:'student'} : url === '/api/products' ? [product] : []};
+      return {ok:true,json:async()=> url === '/api/student' ? {id:123,name:'Test',role:'student',show_prices:showPrices} : url === '/api/products' ? [product] : []};
     };
     w.eval(source('app'));
     w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
@@ -33,12 +34,12 @@ async function page(name, language = 'en-US') {
     w.goToSection('urunler');
     await tick();
     const catalog = w.document.getElementById('order-product-list');
-    assert.equal(catalog.textContent.includes('₺'), language === 'tr-TR');
+    assert.equal(catalog.textContent.includes('₺'), showPrices);
     catalog.querySelector('button').click();
     await tick();
     assert.match(w.document.getElementById('toast').textContent, language === 'tr-TR' ? /Sepete eklendi/ : /Added to cart/);
     assert.equal(JSON.parse(w.localStorage.getItem('sb_order_cart_v1'))[0].qty, 1);
-    assert.equal(w.document.getElementById('order-cart').textContent.includes('₺'), language === 'tr-TR');
+    assert.equal(w.document.getElementById('order-cart').textContent.includes('₺'), showPrices);
     const count = calls.length;
     w.goToSection('portal'); w.goToSection('urunler'); await tick();
     assert.equal(calls.length,count,'visited tabs retain loaded data');
@@ -46,12 +47,12 @@ async function page(name, language = 'en-US') {
     if(language !== 'tr-TR') assert.ok(w.document.body.textContent.includes('Quick tips'));
     dom.window.close();
   }
-  for (const language of ['tr-TR', 'en-US']) {
-    const dom=await page('product',language),w=dom.window;
+  for (const [language, fixture] of [['tr-TR','product'],['en-US','product'],['tr-TR','product_noprice']]) {
+    const dom=await page(fixture,language),w=dom.window;
     const script=[...w.document.scripts].find(script=>script.textContent.includes('const storageKey'));
     w.eval(script.textContent);
     w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
-    assert.equal(w.document.getElementById('product-price').hidden, language !== 'tr-TR');
+    assert.equal(w.document.getElementById('product-price').hidden, fixture === 'product_noprice');
     w.document.getElementById('product-add-to-cart').click();
     await tick();
     assert.equal(w.document.getElementById('product-cart-popover').classList.contains('hidden'),false);

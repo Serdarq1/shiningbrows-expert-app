@@ -770,6 +770,7 @@ def api_student() -> Any:
     student_copy = dict(student)
     has_password = bool(student_copy.pop("password", None))
     student_copy["has_password"] = has_password
+    student_copy["show_prices"] = viewer_can_see_prices(student)
     avatar_key = student_copy.get("avatar_url", "")
     if avatar_key:
         student_copy["avatar_path"] = avatar_key
@@ -903,6 +904,26 @@ def _parse_price(value: Any) -> Optional[float]:
         return float(cleaned)
     except ValueError:
         return None
+
+
+def viewer_can_see_prices(student: Optional[Dict[str, Any]]) -> bool:
+    if not student or student.get("role") == "guest":
+        return False
+    # country is set by admins in Supabase (see migration 20261208000000); KKTC shares +90, so phone can't decide
+    return student.get("role") in ELEVATED_ROLES or str(student.get("country") or "").strip().upper() == "TR"
+
+
+def current_viewer_can_see_prices() -> bool:
+    if session.get("guest") or "student_id" not in session:
+        return False
+    try:
+        return viewer_can_see_prices(get_current_student())
+    except Exception:
+        return False  # fail closed: no prices when the expert can't be loaded
+
+
+def strip_prices(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{k: v for k, v in row.items() if k != "price"} for row in rows]
 
 
 def format_try(value: Optional[float]) -> str:
@@ -3226,6 +3247,8 @@ def products():
             .execute()
         )
         question = getattr(response, "data", []) or []
+        if not current_viewer_can_see_prices():
+            question = strip_prices(question)
         return jsonify(question), 200
     except Exception as e:
         print("Failed to fetch ", e)
@@ -3266,6 +3289,9 @@ def product_detail(product_id: str) -> Any:
                 related = getattr(rel_resp, "data", []) or []
             except Exception as exc:
                 print("Related products fetch failed:", exc)
+        if not current_viewer_can_see_prices():
+            product = strip_prices([product])[0]
+            related = strip_prices(related)
         return render_template(
             "product.html",
             product=product,
