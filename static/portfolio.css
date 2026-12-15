@@ -1,0 +1,42 @@
+.pf {grid-column:1/-1;min-width:0;max-width:100%;background:white;border:1px solid #e6e3de;border-radius:22px;padding:clamp(15px,3vw,28px);color:#191918;font-size:14px;box-sizing:border-box}
+.pf[hidden]{display:none}
+.pf h3 {font:500 29px/1.2 'Playfair Display',Georgia,serif;letter-spacing:-.8px}
+.pf h4 {font-size:16px;font-weight:700;margin:18px 0 12px}
+.pf p {font-size:13px;line-height:1.6;color:#605f5b;margin:8px 0;overflow-wrap:anywhere}
+.pf button,.pf a {line-height:1.25;font-size:13px;font-weight:600;border:1px solid #dedbd6;border-radius:100px;padding:10px 14px;min-height:42px;transition:background .16s,color .16s;overflow-wrap:anywhere;max-width:100%}
+.pf button:focus-visible,.pf a:focus-visible,.pf-pill:focus-within {outline:3px solid #b99252;outline-offset:2px}
+.pf .pf-primary,.pf-chips button[aria-pressed=true],.pf-pill {background:#191918;color:white;border-color:#191918}
+.pf-chips button[aria-pressed=true]::before {content:'✓ ';color:#f5d39e}
+.pf .pf-new {border-style:dashed;background:#f9f7f3}
+.pf-row,.pf-actions,.pf-chips,.pf-tools,.pf-pill {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pf-row {justify-content:space-between}
+.pf-count {background:#f6f3ee;padding:5px 12px;border-radius:50px;font-size:12px;font-weight:bold}
+.pf-strip {display:flex;gap:10px;overflow-x:auto;scroll-snap-type:x proximity;padding:8px 3px}
+.pf-card,.pf .pf-add {flex:0 0 156px;scroll-snap-align:start}
+.pf .pf-add {white-space:pre-line;background:#f7f5f1;min-height:165px;border:1px dashed #a79b86;border-radius:16px;line-height:2}
+.pf .pf-add:only-child {flex:1}
+.pf .pf-tile {display:block;position:relative;aspect-ratio:4/5;width:100%;background:#eeeae5;border:0;padding:0;border-radius:14px;overflow:hidden}
+.pf-tile img,.pf-tile video {height:100%;width:100%;object-fit:cover}
+.pf-tile span {position:absolute;top:8px;right:8px;border-radius:50px;padding:5px 8px;min-width:26px;background:#151515bd;color:white;font-size:12px}
+.pf-tile[aria-pressed=true] {outline:3px solid #a78243;outline-offset:-3px}
+.pf-tile[aria-pressed=true] span {background:#f5d39e;color:black}
+.pf-tools {justify-content:flex-end;gap:2px}
+.pf-tools button {border:0;padding:6px 10px;font-size:12px}
+.pf-tools button:last-child {font-size:20px;min-width:42px}
+.pf-pill {border-radius:50px;padding-left:15px;flex-wrap:nowrap;max-width:100%;gap:0}
+.pf-pill input {min-width:0;width:145px;color:white;background:transparent;border:0;outline:0;font-size:16px}
+.pf-pill input::placeholder {color:#ccc}
+.pf-pill button {border:0;font-size:17px;padding:8px 12px}
+.pf .pf-note {border-top:1px solid #eee;margin-top:20px;padding-top:14px}
+.pf-actions .pf-primary {flex:auto}
+.pf-dialog {margin:auto;width:min(94vw,620px);max-height:88dvh;overflow:auto;overscroll-behavior:contain}
+.pf-dialog::backdrop {background:#000a}
+.pf-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:14px 0}
+.pf-dialog .pf-primary {position:sticky;bottom:0;width:100%;box-shadow:0 0 0 6px white}
+.pf-stage>* {width:100%;height:55dvh;object-fit:contain;background:#111;border-radius:14px;margin:14px 0}
+.pf-stack {display:flex;align-items:center;justify-content:center;padding:8px 0 15px}
+.pf-stack>* {width:70px;height:86px;object-fit:cover;border-radius:10px;border:2px solid white;box-shadow:0 4px 10px #0002;transform:rotate(-9deg)}
+.pf-stack>*+* {margin-left:-18px;transform:translateY(-6px);z-index:1}
+.pf-stack>*:nth-child(3) {transform:rotate(9deg);z-index:0}
+.pf-count:has(button){display:flex;align-items:center;gap:9px;background:none;padding:0}
+.pf-count button {min-height:38px;background:#f7f5f1}

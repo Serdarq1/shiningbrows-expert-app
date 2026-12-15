@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='portfolio.css') }}">
+<script defer src="{{ url_for('static', filename='js/portfolio.js') }}"></script>
 <script defer src="{{ url_for('static', filename='js/app.js') }}"></script>
 {% endblock %}
 {% block content %}
@@ -334,19 +336,9 @@
         <p class="text-xs ">Uzmanlık Durumu:</p>
         <p class="text-sm bg-gray-100 p-3 w-full text-zinc-800 rounded-lg text-lg" id="expert-status"></p>
       </div>
-      <form id="profile-form" class="space-y-3">
-        <div class="flex items-center gap-2">
-          <input id="profile-country" name="country_code" placeholder="+90"
-                 class="w-20 rounded-lg bg-white border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-zinc-400">
-          <input id="profile-phone" name="phone" placeholder="5465330367"
-                 class="flex-1 rounded-lg bg-white border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-zinc-400">
-        </div>
-        <button type="submit" class="w-full py-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-900 text-white font-semibold shadow-md">
-          Kaydet
-        </button>
-      </form>
-      <p id="profile-success" class="hidden text-sm text-zinc-700">Profil güncellendi.</p>
     </div>
+
+    <div id="portfolio" hidden class="pf" aria-label="Portföyüm"></div>
 
     {% if clerk_key %}
     <div class="p-4 space-y-3">
@@ -698,7 +690,6 @@
               <th class="text-left py-2 pr-4 font-semibold">Fotoğraf</th>
               <th class="text-left py-2 pr-4 font-semibold">Ad Soyad</th>
               <th class="text-left py-2 pr-4 font-semibold">Uzmanlık</th>
-              <th class="text-left py-2 pr-4 font-semibold">Telefon</th>
               <th class="text-left py-2 pr-4 font-semibold">Konum</th>
             </tr>
           </thead>

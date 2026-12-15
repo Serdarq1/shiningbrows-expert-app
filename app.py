@@ -2948,6 +2948,9 @@ def update_profile() -> Any:
 
     updates: Dict[str, Any] = {}
     if expert_status:
+        # Public profile ranks are managed through the existing admin route.
+        if student.get("role") != "admin":
+            return jsonify({"error": "Yetkisiz işlem."}), 403
         if expert_status not in ALLOWED_EXPERT_STATUSES:
             return jsonify({"error": "Geçersiz uzmanlık durumu."}), 400
         updates["expert_status"] = expert_status
@@ -3080,7 +3083,7 @@ def api_experts() -> Any:
     try:
         response = (
             supabase.table("shining_brows_student_database")
-            .select("id,name,expert_status,city,phone,avatar_url")
+            .select("id,name,expert_status,city,avatar_url")
             .order("name", desc=False)
             .execute()
         )
@@ -3114,7 +3117,7 @@ def api_expert_detail(expert_id: str) -> Any:
     try:
         response = (
             supabase.table("shining_brows_student_database")
-            .select("id,name,expert_status,city,phone,avatar_url,email")
+            .select("id,name,expert_status,city,avatar_url,email")
             .eq("id", expert_id)
             .limit(1)
             .execute()
@@ -3304,6 +3307,9 @@ def product_detail(product_id: str) -> Any:
         return jsonify({"error": "Ürün yüklenemedi."}), 500
     
 
+
+from portfolio import register as register_portfolio
+register_portfolio(app, lambda: supabase, lambda: get_current_student(), build_image_url)
 
 if __name__ == "__main__":
     app.run(debug=True)

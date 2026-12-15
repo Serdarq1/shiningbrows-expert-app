@@ -67,7 +67,6 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   setupSupportForm();
   setupPhotoForm();
-  setupProfileForm();
   setupAvatarForm();
   setupPasswordForm();
   setupClerkAccount();
@@ -373,7 +372,7 @@ function loadSectionData(section) {
   const loaders = {
     "portal": [],
     "hizli-bilgiler": [loadRules, loadQuickTips, loadEducation],
-    "profil": [loadPhotos],
+    "profil": [async () => { if (!isGuestUser) await window.portfolioEditor?.open(); }],
     "urun-bilgileri": [loadProducts],
     "urunler": [loadOrderProducts, loadOrderHistory],
     "uzman-akisi": [loadFeed, loadPhotos],
@@ -636,13 +635,6 @@ async function loadStudent() {
     isGuestUser = currentUserRole === "guest";
     currentUserName = student.name || "";
     studentHasPassword = !!student.has_password;
-    const phoneInput = document.getElementById("profile-phone");
-    const countryInput = document.getElementById("profile-country");
-    if (phoneInput) {
-      const parsed = parsePhoneNumber(student.phone || "");
-      phoneInput.value = parsed.localNumber;
-      if (countryInput) countryInput.value = parsed.countryCode;
-    }
     currentUserPhone = student.phone || "";
     const avatar = document.getElementById("profile-avatar");
     if (avatar) {
@@ -2461,7 +2453,6 @@ async function loadExperts() {
       const avatarUrl = escapeHTML(expert.avatar_url || "../static/img/user-logo.png");
       const displayName = escapeHTML(toTitleCase(expert.name) || "-");
       const statusLabel = escapeHTML(formatExpertStatus(expert.expert_status));
-      const phoneLabel = escapeHTML(expert.phone || "-");
       const cityLabel = escapeHTML(expert.city || "-");
       const statusCell = currentUserRole === "admin"
         ? `
@@ -2478,7 +2469,6 @@ async function loadExperts() {
         </td>
         <td class="py-2 pr-4 font-semibold">${displayName}</td>
         <td class="py-2 pr-4">${statusCell}</td>
-        <td class="py-2 pr-4">${phoneLabel}</td>
         <td class="py-2 pr-4">${cityLabel}</td>
         ${currentUserRole === "admin" ? `
         <td class="py-2 pr-2 text-right">
@@ -2567,7 +2557,6 @@ function buildExpertProfileHTML(expert) {
   const rows = [
     ["Konum", expert.city],
     ["Workshop", expert.workshop_name],
-    ["Telefon", expert.phone],
     ["E-posta", expert.email],
   ].filter(([, value]) => value);
   return `
@@ -2884,37 +2873,6 @@ async function setupClerkAccount() {
   }
 }
 
-function setupProfileForm() {
-  const form = document.getElementById("profile-form");
-  const success = document.getElementById("profile-success");
-  if (!form) return;
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const phone = form.phone.value.trim();
-    const countryCode = form.country_code ? form.country_code.value.trim() : "+90";
-    const fullPhone = buildFullPhone(countryCode, phone);
-    if (!fullPhone) {
-      showToast("Lütfen telefon numarası girin.", { type: "error" });
-      return;
-    }
-    try {
-      await fetchJSON("/api/account/profile", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: fullPhone }),
-      });
-      currentUserPhone = fullPhone;
-      if (success) {
-        success.classList.remove("hidden");
-        setTimeout(() => success.classList.add("hidden"), 2000);
-      }
-      showToast("Profil güncellendi.", { type: "success" });
-      loadExperts();
-    } catch (err) {
-      showToast("Profil güncellenemedi.", { type: "error" });
-    }
-  });
-}
 
 function setupAvatarForm() {
   const form = document.getElementById("avatar-form");
@@ -3189,6 +3147,7 @@ async function loadPhotos() {
   gallery.innerHTML = spinner();
   try {
     const photos = await fetchJSON("/api/photos");
+    window.portfolioEditor?.syncPhotos(photos);
     if (!photos.length) {
       gallery.innerHTML = '<p class="text-sm text-zinc-600 text-center py-4">Henüz fotoğraf yok.</p>';
       return;
