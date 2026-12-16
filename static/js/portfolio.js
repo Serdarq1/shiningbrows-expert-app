@@ -7,7 +7,7 @@
     'Brow Henna', 'Kaş Tasarımı', 'Kaş Laminasyonu', 'Kaş Vitamini', 'Lash Lifting', 'Lip Blush'];
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
-    node.className = cls;
+    if (cls) node.className = cls;
     if (text) node.textContent = text;
     return node;
   };
@@ -34,20 +34,12 @@
     dirty = true;
     status.textContent = t('Kaydedilmemiş değişiklikler', 'Unsaved changes');
   };
-  function media(item, preview = false) {
-    const video = item.kind === 'video';
-    const node = el(video ? 'video' : 'img', '');
-    if (video) {
-      node.controls = preview;
-      node.playsInline = true;
-      node.preload = 'metadata';
-      node.muted = !preview;
-    } else {
-      node.loading = 'lazy';
-      node.alt = t('İşlem fotoğrafı', 'Procedure photo');
-    }
-    node.src = item.url + (video ? '#t=0.1' : '');
-    return node;
+  function photoEl(item) {
+    const img = el('img', '');
+    img.loading = 'lazy';
+    img.alt = t('İşlem fotoğrafı', 'Procedure photo');
+    img.src = item.url;
+    return img;
   }
   function dialog(title) {
     const row = el('div', 'pf-row');
@@ -62,7 +54,7 @@
     const label = el('strong', '');
     function move(delta) {
       index = (index + delta + state.media.length) % state.media.length;
-      stage.replaceChildren(media(mediaFor(state.media[index]), true));
+      stage.replaceChildren(photoEl(mediaFor(state.media[index])));
       label.textContent = (index + 1) + ' / ' + state.media.length;
     }
     const controls = el('div', 'pf-row');
@@ -73,15 +65,13 @@
   }
   function renderStrip() {
     strip.replaceChildren();
-    count.replaceChildren();
-    if (state.media.length) count.append(button(t('Düzenle', 'Edit'), choose));
-    count.append(document.createTextNode(state.media.length + ' / 24'));
+    count.textContent = state.media.length + ' / 24';
     state.media.forEach((id, i) => {
       const item = mediaFor(id);
+      if (!item) return;
       const card = el('div', 'pf-card');
       const tile = button('', () => preview(i), 'pf-tile');
-      tile.append(media(item), el('span', '', (item.kind === 'video' ? '▶ ' : '') +
-        (i ? String(i + 1) : t('Kapak', 'Cover'))));
+      tile.append(photoEl(item), el('span', '', i ? String(i + 1) : t('Kapak', 'Cover')));
       const tools = el('div', 'pf-tools');
       if (i) tools.append(button(t('Kapak yap', 'Set cover'), () => {
         state.media.splice(i, 1);
@@ -98,11 +88,11 @@
       card.append(tile, tools);
       strip.append(card);
     });
-    const add = button(t('＋ Medya seç', '＋ Choose media'), choose, 'pf-add');
+    const add = button(t('＋ Fotoğraf seç', '＋ Choose photos'), choose, 'pf-add');
     if (!state.media.length && state.library.length) {
       const stack = el('span', 'pf-stack');
       stack.setAttribute('aria-hidden', 'true');
-      state.library.slice(0, 3).forEach(item => stack.append(media(item)));
+      state.library.slice(0, 3).forEach(item => stack.append(photoEl(item)));
       add.prepend(stack);
     }
     strip.append(add);
@@ -118,55 +108,44 @@
     }, 'pf-primary');
     const note = el('p', '');
     note.role = 'status';
-    const upload = el('input', '');
-    upload.type = 'file'; upload.hidden = true; upload.accept = 'video/mp4';
-    const clip = button(t('＋ Video ekle', '＋ Add video'), () => upload.click());
     const refresh = () => {
       done.textContent = t('Seçimi uygula', 'Apply selection') + ' · ' + selected.length + '/24';
       for (const tile of grid.children) {
         const i = selected.indexOf(tile.dataset.id);
         tile.setAttribute('aria-pressed', String(i >= 0));
-        tile.lastChild.textContent = (tile.dataset.video ? '▶ ' : '') + (i < 0 ? '+' : i + 1);
+        tile.lastChild.textContent = i < 0 ? '+' : String(i + 1);
       }
     };
-    function addTile(item, first = false) {
+    function addTile(item) {
       const tile = button('', () => {
         const i = selected.indexOf(item.id);
         if (i >= 0) selected.splice(i, 1);
         else if (selected.length < 24) selected.push(item.id);
-        else { note.textContent = t('En fazla 24 seçim.', 'Choose up to 24.'); return; }
+        else { note.textContent = t('En fazla 24 fotoğraf seçebilirsin.', 'Choose up to 24 photos.'); return; }
         note.textContent = ''; refresh();
       }, 'pf-tile');
       // The portal's double-tap guard distinguishes buttons by DOM id.
       tile.id = 'pf-pick-' + item.id;
       tile.dataset.id = item.id;
-      if (item.kind === 'video') tile.dataset.video = '1';
-      tile.append(media(item), el('span', ''));
-      if (first) grid.prepend(tile); else grid.append(tile);
+      tile.append(photoEl(item), el('span', ''));
+      grid.append(tile);
     }
     state.library.forEach(item => addTile(item));
-    upload.onchange = async () => {
-      const file = upload.files[0];
-      if (!file) return;
-      upload.value = '';
-      if (file.size > 25 * 1024 * 1024) { note.textContent = 'MP4 · 25 MB max'; return; }
-      const data = new FormData();
-      data.append('clip', file);
-      clip.disabled = true;
-      note.textContent = t('Yükleniyor…', 'Uploading…');
-      try {
-        const item = await fetchJSON('/api/portfolio/clips', { method: 'POST', body: data });
-        state.library.unshift(item);
-        addTile(item, true);
-        if (selected.length < 24) selected.push(item.id);
-        refresh(); note.textContent = t('Video eklendi.', 'Video added.');
-      } catch (err) { note.textContent = err.message; }
-      finally { clip.disabled = false; }
-    };
-    const row = el('div', 'pf-row');
-    row.append(clip, el('small', '', 'MP4 · 25 MB max'), upload);
-    modal.append(el('p', '', t('Fotoğraflarım bölümündeki görselleri istediğin sırayla seç. İlk seçim kapağın olur.',
-      'Tap photos from My Photos in display order. The first becomes your cover.')), row, note, grid, done);
+    if (!state.library.length) {
+      note.textContent = t(
+        'Henüz yüklenmiş fotoğrafın yok. Önce Uzman Akışı bölümünden işlem öncesi/sonrası fotoğraflarını yükle.',
+        'No uploaded photos yet. Upload your before/after procedure photos in Expert Feed first.'
+      );
+    }
+    modal.append(
+      el('p', '', t(
+        'Yüklediğin işlem fotoğraflarını göstermek istediğin sırayla seç. İlk seçim kapak fotoğrafın olur.',
+        'Tap your uploaded procedure photos in display order. The first becomes your cover photo.'
+      )),
+      note,
+      grid,
+      done
+    );
     refresh();
   }
   function renderChips() {
@@ -189,6 +168,7 @@
       field.placeholder = t('İşlem adı', 'Service name');
       field.setAttribute('aria-label', field.placeholder);
       const ok = el('button', '', '✓');
+      ok.type = 'submit';
       ok.setAttribute('aria-label', t('Ekle', 'Add'));
       const cancel = () => { pill.replaceWith(add); add.focus(); };
       const close = button('×', cancel);
@@ -211,41 +191,63 @@
   async function save(published) {
     if (busy) return;
     if (published && !state.published && !confirm(t(
-      'Adın, profil görselin, uzmanlık durumun, seçtiğin işlemler ve izinli çalışmaların herkese açık olacak. Yayınlansın mı?',
-      'Publish your name, portrait, expert status, selected services and work you have permission to share?'))) return;
+      'Adın, profil görselin, uzmanlık durumun, seçtiğin işlemler ve seçtiğin işlem fotoğrafları herkese açık olacak. Yayınlansın mı?',
+      'Publish your name, portrait, expert status, selected services and selected procedure photos?'))) return;
     busy = true; root.inert = true;
     status.textContent = t('Kaydediliyor…', 'Saving…');
     try {
-      const {media, services, custom_services} = state;
+      const { media, services, custom_services } = state;
       const withdrawing = state.published && !published;
-      const result = await fetchJSON('/api/portfolio', {method:'PUT', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify(withdrawing ? {published:false} : {media, services, custom_services, published})});
+      const result = await fetchJSON('/api/portfolio', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(withdrawing ? { published: false } : { media, services, custom_services, published })
+      });
       Object.assign(state, result);
       const pending = withdrawing && dirty;
       dirty = false; renderActions();
       if (pending) changed();
-    } catch (err) { status.textContent = t('Kaydedilemedi. Tekrar dene.', 'Save failed. Please retry.'); }
-    finally { busy = false; root.inert = false; }
+      else if (published) showToast(t('Portföy kaydedildi ve yayınlandı.', 'Portfolio saved and published.'));
+      else if (withdrawing) showToast(t('Portföy yayından kaldırıldı.', 'Portfolio unpublished.'));
+    } catch {
+      status.textContent = t('Kaydedilemedi. Tekrar dene.', 'Save failed. Please retry.');
+    } finally {
+      busy = false; root.inert = false;
+    }
   }
   function renderActions() {
     actions.replaceChildren();
-    status.textContent = state.published ? t('Yayında', 'Published') : t('Taslak · Yalnızca sen görebilirsin', 'Private draft');
-    if (state.published) {
+    status.textContent = state.published
+      ? t('Yayında · Profil sayfan herkese açık', 'Published · Your profile page is live')
+      : t('Henüz yayınlanmadı', 'Not published yet');
+
+    actions.append(button(t('Kaydet ve yayınla', 'Save & publish'), () => save(true), 'pf-primary'));
+
+    if (state.published && state.slug) {
+      const settings = el('details', 'pf-settings');
+      const summary = el('summary', '', t('Yayın ayarları', 'Publishing settings'));
+      const body = el('div', 'pf-settings-body');
       const link = el('a', '', t('Profilimi aç ↗', 'View profile ↗'));
       link.href = 'https://www.shiningbrowsacademy.com/experts/' + state.slug;
-      link.target = '_blank'; link.rel = 'noopener';
-      actions.append(link, button(t('Bağlantıyı kopyala', 'Copy link'), async () => {
-        try { await navigator.clipboard.writeText(link.href); showToast(t('Kopyalandı', 'Copied')); }
-        catch { status.textContent = link.href; }
-      }), button(t('Yayından kaldır', 'Unpublish'), () => save(false)));
-    } else actions.append(button(t('Taslağı kaydet', 'Save draft'), () => save(false)));
-    actions.append(button(state.published ? t('Değişiklikleri yayınla', 'Publish changes') :
-      t('Web’de yayınla', 'Publish online'), () => save(true), 'pf-primary'));
+      link.target = '_blank';
+      link.rel = 'noopener';
+      const copy = button(t('Bağlantıyı kopyala', 'Copy link'), async () => {
+        try {
+          await navigator.clipboard.writeText(link.href);
+          showToast(t('Bağlantı kopyalandı', 'Link copied'));
+        } catch {
+          status.textContent = link.href;
+        }
+      });
+      const unpublish = button(t('Yayından kaldır', 'Unpublish'), () => save(false), 'pf-danger');
+      body.append(link, copy, unpublish);
+      settings.append(summary, body);
+      actions.append(settings);
+    }
   }
   function syncPhotos(photos) {
     if (!state || !Array.isArray(photos)) return;
-    state.library = [...photos.map(p => ({id:'p:' + p.id, url:p.image_url, kind:'image'})),
-      ...state.library.filter(item => item.kind === 'video')];
+    state.library = photos.map(p => ({ id: 'p:' + p.id, url: p.image_url, kind: 'image' }));
     state.media = state.media.filter(mediaFor);
     renderStrip();
   }
@@ -256,14 +258,28 @@
     try {
       state = await fetchJSON('/api/portfolio');
       heading.replaceChildren(el('h3', '', t('Portföyüm', 'My portfolio')), count);
-      root.replaceChildren(heading, el('p', '', t('Çalışmalarını seç. Portföyden çıkardığın görseller Fotoğraflarım’da kalır.',
-        'Choose your work. Removing a photo here keeps it in My Photos.')), strip, services, chips, status, actions, modal);
+      root.replaceChildren(
+        heading,
+        el('p', '', t(
+          'Yayınlamak istediğin işlem öncesi ve sonrası fotoğraflarını seç. Portföyden çıkardığın görseller Fotoğraflarım’da kalır.',
+          'Choose the before and after procedure photos to publish. Removing a photo here keeps it in My Photos.'
+        )),
+        strip,
+        services,
+        chips,
+        status,
+        actions,
+        modal
+      );
       renderStrip(); renderChips(); renderActions();
     } catch {
       state = null;
-      root.replaceChildren(el('p', '', t('Portföy yüklenemedi.', 'Portfolio unavailable.')), button(t('Tekrar dene', 'Retry'), open));
+      root.replaceChildren(
+        el('p', '', t('Portföy yüklenemedi.', 'Portfolio unavailable.')),
+        button(t('Tekrar dene', 'Retry'), open)
+      );
     }
   }
   window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
-  window.portfolioEditor = {open, syncPhotos};
+  window.portfolioEditor = { open, syncPhotos };
 })();

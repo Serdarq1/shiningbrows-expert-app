@@ -48,7 +48,6 @@ def fixture():
                    for i, owner in enumerate([7, 7, 8, 7], 1)]
     }
     db.table.side_effect = lambda name: Query(db.rows[name])
-    db.storage.from_.return_value.list.return_value = []
     return db
 
 
@@ -63,8 +62,8 @@ class PortfolioTests(unittest.TestCase):
             self.addCleanup(mock.stop)
         self.payload = dict(media=['p:2', 'p:1'], services=['Henna', 'Custom'], custom_services=['Custom'], published=False)
 
-    def test_ownership(self):
-        for key in ['p:3', 'v:../7/test.mp4', 'p:99']:
+    def test_ownership_and_photo_only_keys(self):
+        for key in ['p:3', 'v:../7/test.mp4', 'v:' + 'a' * 32 + '.mp4', 'p:99']:
             result = self.client.put('/api/portfolio', json=dict(self.payload, media=[key]))
             self.assertEqual(result.status_code, 400)
         self.assertFalse(self.db.rows['expert_portfolios'])
@@ -75,37 +74,31 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(self.client.get(endpoint).status_code, 404)
         self.assertEqual(self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug'], slug)
         result = self.client.get(endpoint).json
-        self.assertEqual(set(result), {'avatar','name','status','media','services'})
-        self.assertEqual([v['url'].split('/')[-1] for v in result['media']], ['2.webp','1.webp'])
+        self.assertEqual(set(result), {'avatar', 'name', 'status', 'media', 'services'})
+        self.assertEqual([v['url'].split('/')[-1] for v in result['media']], ['2.webp', '1.webp'])
+        self.assertTrue(all(v['kind'] == 'image' for v in result['media']))
         self.db.rows['photos'].pop(0)
         self.assertEqual(len(self.client.get(endpoint).json['media']), 1)
         self.client.put('/api/portfolio', json=self.payload)
         self.assertEqual(self.client.get(endpoint).status_code, 404)
 
-    def test_guest_and_invalid_clip(self):
-        result = self.client.post('/api/portfolio/clips', data={'clip':(io.BytesIO(b'bad'), 'bad.mp4')})
-        self.assertEqual(result.status_code, 400)
+    def test_guest_access_denied(self):
         with self.client.session_transaction() as session:
             session['guest'] = True
         self.assertEqual(self.client.get('/api/portfolio').status_code, 401)
         self.assertEqual(self.client.put('/api/portfolio', json=self.payload).status_code, 401)
 
-    def test_unpublish_during_storage_outage(self):
-        slug = self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug']
-        self.db.storage.from_.return_value.list.side_effect = RuntimeError()
-        self.assertEqual(self.client.put('/api/portfolio', json={'published': False}).status_code, 200)
-        self.assertEqual(self.client.get('/api/public/portfolios/' + slug).status_code, 404)
-
-    def test_video_is_private_until_selected(self):
-        bucket = self.db.storage.from_.return_value
-        bucket.create_signed_url.return_value = {'signedURL': 'https://example.org/video.mp4'}
+    def test_clip_endpoint_removed(self):
         clip = io.BytesIO(b'\x00\x00\x00 ftypisom' + bytes(64))
         result = self.client.post('/api/portfolio/clips', data={'clip': (clip, 'demo.mp4')})
-        self.assertEqual(result.status_code, 201)
-        key = result.json['id']
-        self.assertEqual(bucket.upload.call_args.args[0], '7/' + key[2:])
-        bucket.list.return_value = [{'name': key[2:]}]
-        self.assertEqual(self.client.get('/api/portfolio').json['media'], [])
-        slug = self.client.put('/api/portfolio', json=dict(self.payload, media=[key], published=True)).json['slug']
-        result = self.client.get('/api/public/portfolios/' + slug)
-        self.assertEqual(result.json['media'], [{'kind':'video','url':'https://example.org/video.mp4'}])
+        self.assertEqual(result.status_code, 404)
+
+    def test_photo_uploader_rejects_disguised_mp4(self):
+        disguised = io.BytesIO(b'\x00\x00\x00 ftypisom' + bytes(64))
+        result = self.client.post('/api/photos', data={'photo': (disguised, 'fake.jpg', 'image/jpeg')})
+        self.assertEqual(result.status_code, 400)
+
+    def test_unpublish_minimal_payload(self):
+        slug = self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug']
+        self.assertEqual(self.client.put('/api/portfolio', json={'published': False}).status_code, 200)
+        self.assertEqual(self.client.get('/api/public/portfolios/' + slug).status_code, 404)

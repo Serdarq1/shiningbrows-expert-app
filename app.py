@@ -2045,6 +2045,12 @@ def api_photos_post() -> Any:
     if not file_bytes:
         return jsonify({"error": "Dosya boş görünüyor."}), 400
 
+    # Reject MP4/QuickTime video payloads even if disguised with an image filename or MIME type.
+    if len(file_bytes) >= 12 and file_bytes[4:8] == b"ftyp" and file_bytes[8:12] in {
+        b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ", b"qt  "
+    }:
+        return jsonify({"error": "Video dosyası yüklenemez. Lütfen yalnızca fotoğraf yükleyin."}), 400
+
     file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
     storage_key = f"{student['id']}/{uuid.uuid4().hex}{extension}"
 

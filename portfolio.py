@@ -5,7 +5,6 @@ import unicodedata
 from flask import jsonify, request, session
 
 TABLE = "expert_portfolios"
-CLIPS = "portfolio-clips"
 STUDENTS = "shining_brows_student_database"
 
 
@@ -32,23 +31,15 @@ def names(values):
 def library(db, owner, selected=None):
     photos = db.table("photos").select("id,image_url").eq("student_id", owner)
     if selected is not None:
-        ids = [key[2:] for key in selected if re.fullmatch(r"p:[0-9]+", key)]
+        ids = [key[2:] for key in selected if isinstance(key, str) and re.fullmatch(r"p:[0-9]+", key)]
         photos = photos.in_("id", ids) if ids else None
     rows = photos.order("created_at", desc=True).execute().data if photos is not None else []
-    assets = {"p:" + str(row["id"]): row["image_url"] for row in rows if row.get("image_url")}
-    if selected is None or any(key.startswith("v:") for key in selected):
-        for item in db.storage.from_(CLIPS).list(str(owner), {"limit": 100}):
-            if re.fullmatch(r"[a-f0-9]{32}\.mp4", item["name"]):
-                assets["v:" + item["name"]] = f'{owner}/{item["name"]}'
-    return assets
+    return {"p:" + str(row["id"]): row["image_url"] for row in rows if row.get("image_url")}
 
 
 def register(app, get_db, current_student, image_url):
-    def asset(db, key, path):
-        if key.startswith("p:"):
-            return {"kind": "image", "url": image_url(path)}
-        signed = db.storage.from_(CLIPS).create_signed_url(path, 3600)
-        return {"kind": "video", "url": signed["signedURL"]}
+    def asset(path):
+        return {"kind": "image", "url": image_url(path)}
 
     @app.route("/api/portfolio", methods=["GET", "PUT"])
     def edit_portfolio():
@@ -85,37 +76,12 @@ def register(app, get_db, current_student, image_url):
             return jsonify(slug=record.get("slug"), published=record.get("published", False),
                            services=record.get("services", []), custom_services=record.get("custom_services", []),
                            media=[k for k in record.get("media", []) if k in assets],
-                           library=[dict(id=k, **asset(db, k, v)) for k, v in assets.items()])
+                           library=[dict(id=k, **asset(v)) for k, v in assets.items()])
         except ValueError:
             return jsonify(error="Seçimleri kontrol edin."), 400
         except Exception:
             app.logger.error("Portfolio read or save failed")
             return jsonify(error="Portföy şu anda kullanılamıyor."), 503
-
-    @app.post("/api/portfolio/clips")
-    def add_clip():
-        student = current_student()
-        if not student or session.get("guest"):
-            return jsonify(error="Oturum bulunamadı"), 401
-        if not request.content_length or request.content_length > 26 * 1024 * 1024:
-            return jsonify(error="En fazla 25 MB"), 413
-        clip = request.files.get("clip")
-        data = clip.read(25 * 1024 * 1024 + 1) if clip else b""
-        if len(data) > 25 * 1024 * 1024 or data[4:8] != b"ftyp" or data[8:12] not in (
-                b"isom", b"mp41", b"mp42", b"avc1", b"iso5", b"iso6", b"M4V "):
-            return jsonify(error="MP4 video seçin."), 400
-        db = get_db()
-        owner = str(student["id"])
-        name = uuid.uuid4().hex + ".mp4"
-        path = owner + "/" + name
-        try:
-            bucket = db.storage.from_(CLIPS)
-            if len(bucket.list(owner, {"limit": 100})) >= 100:
-                return jsonify(error="Video sınırına ulaşıldı."), 409
-            bucket.upload(path, data, {"content-type": "video/mp4"})
-            return jsonify(id="v:" + name, **asset(db, "v:" + name, path)), 201
-        except Exception:
-            return jsonify(error="Video yüklenemedi."), 503
 
     @app.get("/api/public/portfolios/<slug>")
     def public_portfolio(slug):
@@ -136,7 +102,7 @@ def register(app, get_db, current_student, image_url):
             assets = library(db, owner, record["media"])
             result = jsonify(name=person["name"], avatar=image_url(person.get("avatar_url")),
                              status=person.get("expert_status"), services=record["services"],
-                             media=[asset(db, k, assets[k]) for k in record["media"] if k in assets])
+                             media=[asset(assets[k]) for k in record["media"] if k in assets])
             result.headers["Cache-Control"] = "no-store"
             return result
         except Exception:
