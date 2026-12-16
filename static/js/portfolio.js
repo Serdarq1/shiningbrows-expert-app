@@ -164,15 +164,24 @@
     const add = button(t('＋ İşlem ekle', '＋ Add service'), () => {
       const pill = el('form', 'pf-pill');
       const field = el('input', '');
-      field.maxLength = 45; field.required = true;
+      field.type = 'text';
+      field.maxLength = 45;
+      field.required = true;
+      field.autocomplete = 'off';
+      field.spellcheck = false;
+      field.enterKeyHint = 'done';
+      field.setAttribute('autocapitalize', 'words');
       field.placeholder = t('İşlem adı', 'Service name');
       field.setAttribute('aria-label', field.placeholder);
-      const ok = el('button', '', '✓');
+      const ok = el('button', 'pf-pill-ok');
       ok.type = 'submit';
       ok.setAttribute('aria-label', t('Ekle', 'Add'));
-      const cancel = () => { pill.replaceWith(add); add.focus(); };
-      const close = button('×', cancel);
+      ok.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+      const cancel = () => { pill.replaceWith(add); };
+      const close = button('', cancel, 'pf-pill-cancel');
       close.setAttribute('aria-label', t('İptal', 'Cancel'));
+      close.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+      field.oninput = () => ok.classList.toggle('is-ready', Boolean(field.value.trim()));
       field.onkeydown = e => { if (e.key === 'Escape') cancel(); };
       pill.onsubmit = e => {
         e.preventDefault();
@@ -184,7 +193,9 @@
         if (!state.services.includes(match || value)) state.services.push(match || value);
         changed(); renderChips();
       };
-      pill.append(field, ok, close); add.replaceWith(pill); field.focus();
+      pill.append(field, ok, close);
+      add.replaceWith(pill);
+      field.focus({ preventScroll: true });
     }, 'pf-new');
     chips.append(add);
   }
