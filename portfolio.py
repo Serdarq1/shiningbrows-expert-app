@@ -83,6 +83,27 @@ def register(app, get_db, current_student, image_url):
             app.logger.error("Portfolio read or save failed")
             return jsonify(error="Portföy şu anda kullanılamıyor."), 503
 
+    @app.get("/api/public/portfolios")
+    def public_portfolio_index():
+        db = get_db()
+        try:
+            rows = db.table(TABLE).select("student_id,slug").eq("published", True).execute().data or []
+            if not rows:
+                return jsonify([])
+            ids = [row["student_id"] for row in rows]
+            people = db.table(STUDENTS).select("id,name").in_("id", ids).execute().data or []
+            names_by_id = {person["id"]: person.get("name") for person in people if person.get("name")}
+            items = [
+                {"name": names_by_id[row["student_id"]], "slug": row["slug"]}
+                for row in rows
+                if row.get("slug") and row.get("student_id") in names_by_id
+            ]
+            result = jsonify(items)
+            result.headers["Cache-Control"] = "public, max-age=60"
+            return result
+        except Exception:
+            return jsonify(error="Portföyler yüklenemedi."), 503
+
     @app.get("/api/public/portfolios/<slug>")
     def public_portfolio(slug):
         missing = (jsonify(error="Profil bulunamadı"), 404)

@@ -21,7 +21,8 @@ class Query:
         return self
 
     def in_(self, key, values):
-        self.matches = [r for r in self.matches if str(r[key]) in values]
+        str_vals = {str(v) for v in values}
+        self.matches = [r for r in self.matches if str(r[key]) in str_vals]
         return self
 
     def update(self, values):
@@ -102,3 +103,10 @@ class PortfolioTests(unittest.TestCase):
         slug = self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug']
         self.assertEqual(self.client.put('/api/portfolio', json={'published': False}).status_code, 200)
         self.assertEqual(self.client.get('/api/public/portfolios/' + slug).status_code, 404)
+
+    def test_public_portfolio_index(self):
+        self.client.put('/api/portfolio', json=self.payload)
+        self.assertEqual(self.client.get('/api/public/portfolios').json, [])
+        slug = self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug']
+        index = self.client.get('/api/public/portfolios').json
+        self.assertEqual(index, [{'name': 'Ayşe Işık', 'slug': slug}])
