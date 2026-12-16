@@ -28,6 +28,21 @@ def names(values):
     return list(result.values())
 
 
+def instagram_handle(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError
+    raw = value.strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"^https?://(?:www\.)?instagram\.com/", "", raw, flags=re.IGNORECASE)
+    raw = raw.split("?", 1)[0].split("#", 1)[0].strip("/").lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9._]{1,30}", raw):
+        raise ValueError
+    return raw
+
+
 def library(db, owner, selected=None):
     photos = db.table("photos").select("id,image_url").eq("student_id", owner)
     if selected is not None:
@@ -69,12 +84,15 @@ def register(app, get_db, current_student, image_url):
                     raise ValueError
                 record = dict(student_id=owner, slug=record.get("slug") or slug_for(student["name"]),
                               media=keys, services=names(body.get("services")),
-                              custom_services=names(body.get("custom_services")), published=body["published"])
+                              custom_services=names(body.get("custom_services")),
+                              instagram=instagram_handle(body.get("instagram")),
+                              published=body["published"])
                 db.table(TABLE).upsert(record, on_conflict="student_id").execute()
-                return jsonify(slug=record["slug"], published=record["published"])
+                return jsonify(slug=record["slug"], published=record["published"], instagram=record["instagram"])
             assets = library(db, owner)
             return jsonify(slug=record.get("slug"), published=record.get("published", False),
                            services=record.get("services", []), custom_services=record.get("custom_services", []),
+                           instagram=record.get("instagram") or "",
                            media=[k for k in record.get("media", []) if k in assets],
                            library=[dict(id=k, **asset(v)) for k, v in assets.items()])
         except ValueError:
@@ -111,7 +129,7 @@ def register(app, get_db, current_student, image_url):
             return missing
         db = get_db()
         try:
-            rows = db.table(TABLE).select("student_id,media,services").eq("slug", slug).eq("published", True).limit(1).execute().data
+            rows = db.table(TABLE).select("student_id,media,services,instagram").eq("slug", slug).eq("published", True).limit(1).execute().data
             if not rows:
                 return missing
             record = rows[0]
@@ -123,6 +141,7 @@ def register(app, get_db, current_student, image_url):
             assets = library(db, owner, record["media"])
             result = jsonify(name=person["name"], avatar=image_url(person.get("avatar_url")),
                              status=person.get("expert_status"), services=record["services"],
+                             instagram=record.get("instagram") or None,
                              media=[asset(assets[k]) for k in record["media"] if k in assets])
             result.headers["Cache-Control"] = "no-store"
             return result

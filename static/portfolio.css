@@ -345,6 +345,53 @@
   }
 }
 
+.pf-ig {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 340px;
+  min-height: 44px;
+  padding: 0 14px;
+  background: #ffffff;
+  border: 1px solid rgba(202, 162, 74, 0.35);
+  border-radius: 12px;
+  transition: border-color 0.16s ease-out, box-shadow 0.16s ease-out;
+}
+
+.pf-ig:focus-within {
+  border-color: var(--sb-gold, #caa24a);
+  box-shadow: 0 0 0 3px rgba(202, 162, 74, 0.16);
+}
+
+.pf-ig-prefix {
+  color: #a1a1aa;
+  font-size: 15px;
+  font-weight: 600;
+  user-select: none;
+}
+
+.pf-ig input {
+  font-family: inherit;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #18181b;
+  font-size: 16px;
+  line-height: 1.25;
+  font-weight: 500;
+  caret-color: var(--sb-gold, #caa24a);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.pf-ig input::placeholder {
+  color: #a1a1aa;
+  font-weight: 400;
+}
+
 .pf .pf-note {
   border-top: 1px solid rgba(202, 162, 74, 0.22);
   margin-top: 18px;

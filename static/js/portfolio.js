@@ -26,6 +26,23 @@
   const count = el('span', 'pf-count');
   const heading = el('div', 'pf-row');
   const services = el('h4', '', t('Yaptığım işlemler', 'My services'));
+  const igHeading = el('h4', '', 'Instagram');
+  const igWrap = el('label', 'pf-ig');
+  const igPrefix = el('span', 'pf-ig-prefix', '@');
+  const igInput = el('input', '');
+  igInput.type = 'text';
+  igInput.maxLength = 60;
+  igInput.autocomplete = 'off';
+  igInput.spellcheck = false;
+  igInput.setAttribute('autocapitalize', 'none');
+  igInput.placeholder = t('kullaniciadi', 'username');
+  igInput.setAttribute('aria-label', t('Instagram kullanıcı adı', 'Instagram username'));
+  igInput.oninput = () => {
+    if (!state) return;
+    state.instagram = igInput.value;
+    changed();
+  };
+  igWrap.append(igPrefix, igInput);
   const modal = el('dialog', 'pf pf-dialog');
   modal.setAttribute('aria-label', t('Portföyüm', 'Portfolio'));
   const mediaFor = id => state.library.find(item => item.id === id);
@@ -207,14 +224,15 @@
     busy = true; root.inert = true;
     status.textContent = t('Kaydediliyor…', 'Saving…');
     try {
-      const { media, services, custom_services } = state;
+      const { media, services, custom_services, instagram } = state;
       const withdrawing = state.published && !published;
       const result = await fetchJSON('/api/portfolio', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(withdrawing ? { published: false } : { media, services, custom_services, published })
+        body: JSON.stringify(withdrawing ? { published: false } : { media, services, custom_services, instagram: instagram || '', published })
       });
       Object.assign(state, result);
+      if (typeof state.instagram === 'string') igInput.value = state.instagram;
       const pending = withdrawing && dirty;
       dirty = false; renderActions();
       if (pending) changed();
@@ -268,6 +286,7 @@
     root.textContent = t('Portföy yükleniyor…', 'Loading portfolio…');
     try {
       state = await fetchJSON('/api/portfolio');
+      igInput.value = state.instagram || '';
       heading.replaceChildren(el('h3', '', t('Portföyüm', 'My portfolio')), count);
       root.replaceChildren(
         heading,
@@ -278,6 +297,8 @@
         strip,
         services,
         chips,
+        igHeading,
+        igWrap,
         status,
         actions,
         modal

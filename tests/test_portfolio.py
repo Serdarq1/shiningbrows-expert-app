@@ -75,7 +75,8 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(self.client.get(endpoint).status_code, 404)
         self.assertEqual(self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug'], slug)
         result = self.client.get(endpoint).json
-        self.assertEqual(set(result), {'avatar', 'name', 'status', 'media', 'services'})
+        self.assertEqual(set(result), {'avatar', 'name', 'status', 'media', 'services', 'instagram'})
+        self.assertIsNone(result['instagram'])
         self.assertEqual([v['url'].split('/')[-1] for v in result['media']], ['2.webp', '1.webp'])
         self.assertTrue(all(v['kind'] == 'image' for v in result['media']))
         self.db.rows['photos'].pop(0)
@@ -110,3 +111,12 @@ class PortfolioTests(unittest.TestCase):
         slug = self.client.put('/api/portfolio', json=dict(self.payload, published=True)).json['slug']
         index = self.client.get('/api/public/portfolios').json
         self.assertEqual(index, [{'name': 'Ayşe Işık', 'slug': slug}])
+
+    def test_instagram_normalization_and_validation(self):
+        res = self.client.put('/api/portfolio', json=dict(self.payload, instagram='https://www.instagram.com/ayse.brows/?hl=tr', published=True))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json['instagram'], 'ayse.brows')
+        slug = res.json['slug']
+        self.assertEqual(self.client.get('/api/public/portfolios/' + slug).json['instagram'], 'ayse.brows')
+        for bad in ['javascript:alert(1)', 'bad handle!', 'a' * 31]:
+            self.assertEqual(self.client.put('/api/portfolio', json=dict(self.payload, instagram=bad)).status_code, 400)
