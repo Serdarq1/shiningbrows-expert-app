@@ -2526,6 +2526,204 @@ def rules():
         return jsonify([]), 500
 
 
+@app.route("/api/banners", methods=["GET", "POST"])
+def api_banners() -> Any:
+    if not supabase:
+        return jsonify([]), 200
+
+    try:
+        if request.method == "POST":
+            student = get_current_student()
+            if not student:
+                return jsonify({"error": "Oturum bulunamadı"}), 401
+            if student.get("role") not in ELEVATED_ROLES:
+                return jsonify({"error": "Yetkisiz işlem"}), 403
+            payload = request.get_json() if request.is_json else request.form
+            title = (payload.get("title") or "").strip()
+            subtitle = (payload.get("subtitle") or "").strip()
+            badge = (payload.get("badge") or "").strip()
+            action_route = (payload.get("action_route") or "").strip()
+            pure_image = _as_bool(payload.get("pure_image"), False)
+            is_active = _as_bool(payload.get("is_active"), True)
+            audience = (payload.get("audience") or "all").strip().lower()
+            if audience not in {"all", "experts", "guests"}:
+                audience = "all"
+            try:
+                display_order = int(payload.get("display_order") or 0)
+            except (TypeError, ValueError):
+                display_order = 0
+
+            image_key = (payload.get("image_url") or "").strip()
+            image = request.files.get("image")
+            if image:
+                filename = image.filename or ""
+                extension = os.path.splitext(filename)[1] or ".jpg"
+                mimetype = image.mimetype or "application/octet-stream"
+                if not mimetype.startswith("image/") and extension.lower() not in {".heic", ".heif"}:
+                    return jsonify({"error": "Lütfen geçerli bir resim dosyası yükleyin."}), 400
+                file_bytes = image.read()
+                if not file_bytes:
+                    return jsonify({"error": "Dosya boş görünüyor."}), 400
+                file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
+                image_key = f"banners/{uuid.uuid4().hex}{extension}"
+                try:
+                    supabase.storage.from_(SUPABASE_BUCKET).upload(
+                        path=image_key,
+                        file=file_bytes,
+                        file_options={"content-type": mimetype, "upsert": "false"},
+                    )
+                except Exception as exc:
+                    print("Banner image upload failed:", exc)
+                    return jsonify({"error": "Banner görseli yüklenemedi."}), 500
+
+            if not image_key:
+                return jsonify({"error": "Banner görseli gerekli."}), 400
+
+            record = {
+                "title": title,
+                "subtitle": subtitle,
+                "badge": badge,
+                "image_url": image_key,
+                "action_route": action_route,
+                "pure_image": pure_image,
+                "audience": audience,
+                "display_order": display_order,
+                "is_active": is_active,
+            }
+            response = supabase.table("banners").insert(record).execute()
+            inserted = getattr(response, "data", []) or []
+            row = dict(inserted[0] if inserted else record)
+            if row.get("image_url"):
+                row["image_path"] = row["image_url"]
+                row["image_url"] = build_image_url(row["image_url"]) or row["image_url"]
+            return jsonify(row), 201
+
+        viewer = get_current_student()
+        is_elevated = bool(viewer and viewer.get("role") in ELEVATED_ROLES)
+        include_all = is_elevated and request.args.get("all") == "1"
+        is_guest = not viewer or viewer.get("role") == "guest"
+
+        query = (
+            supabase.table("banners")
+            .select("*")
+            .order("display_order", desc=False)
+            .order("id", desc=False)
+        )
+        if not include_all:
+            query = query.eq("is_active", True)
+        response = query.execute()
+        rows = getattr(response, "data", []) or []
+        results = []
+        for item in rows:
+            aud = (item.get("audience") or "all").strip().lower()
+            if not include_all:
+                if is_guest and aud == "experts":
+                    continue
+                if not is_guest and aud == "guests":
+                    continue
+            row = dict(item)
+            storage_key = row.get("image_url") or ""
+            if storage_key:
+                row["image_path"] = storage_key
+                row["image_url"] = build_image_url(storage_key) or storage_key
+            results.append(row)
+        return jsonify(results), 200
+    except Exception as exc:
+        print("Failed to handle banners:", exc)
+        return jsonify([]), 500
+
+
+@app.route("/api/banners/<int:banner_id>", methods=["PUT", "DELETE"])
+def api_banner_update_delete(banner_id: int) -> Any:
+    student = get_current_student()
+    if not student:
+        return jsonify({"error": "Oturum bulunamadı"}), 401
+    if student.get("role") not in ELEVATED_ROLES:
+        return jsonify({"error": "Yetkisiz işlem"}), 403
+    if not supabase:
+        return jsonify({"error": "Supabase yapılandırması eksik."}), 500
+
+    existing_resp = supabase.table("banners").select("*").eq("id", banner_id).limit(1).execute()
+    existing_rows = getattr(existing_resp, "data", []) or []
+    if not existing_rows:
+        return jsonify({"error": "Banner bulunamadı."}), 404
+    existing = existing_rows[0]
+
+    if request.method == "DELETE":
+        try:
+            supabase.table("banners").delete().eq("id", banner_id).execute()
+            old_key = extract_storage_key_for_bucket(existing.get("image_url") or "", SUPABASE_BUCKET)
+            if old_key and old_key.startswith("banners/"):
+                try:
+                    supabase.storage.from_(SUPABASE_BUCKET).remove([old_key])
+                except Exception as exc:
+                    print("Banner image delete failed:", exc)
+            return jsonify({"ok": True})
+        except Exception as exc:
+            print("Banner delete failed:", exc)
+            return jsonify({"error": "Banner silinemedi."}), 500
+
+    payload = request.get_json() if request.is_json else request.form
+    updates: Dict[str, Any] = {}
+    for field in ("title", "subtitle", "badge", "action_route"):
+        if field in payload:
+            updates[field] = (payload.get(field) or "").strip()
+    if "pure_image" in payload:
+        updates["pure_image"] = _as_bool(payload.get("pure_image"), False)
+    if "is_active" in payload:
+        updates["is_active"] = _as_bool(payload.get("is_active"), True)
+    if "audience" in payload:
+        aud = (payload.get("audience") or "all").strip().lower()
+        if aud in {"all", "experts", "guests"}:
+            updates["audience"] = aud
+    if "display_order" in payload:
+        try:
+            updates["display_order"] = int(payload.get("display_order") or 0)
+        except (TypeError, ValueError):
+            pass
+
+    image = request.files.get("image")
+    if image:
+        filename = image.filename or ""
+        extension = os.path.splitext(filename)[1] or ".jpg"
+        mimetype = image.mimetype or "application/octet-stream"
+        if not mimetype.startswith("image/") and extension.lower() not in {".heic", ".heif"}:
+            return jsonify({"error": "Lütfen geçerli bir resim dosyası yükleyin."}), 400
+        file_bytes = image.read()
+        if not file_bytes:
+            return jsonify({"error": "Dosya boş görünüyor."}), 400
+        file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
+        new_key = f"banners/{uuid.uuid4().hex}{extension}"
+        try:
+            supabase.storage.from_(SUPABASE_BUCKET).upload(
+                path=new_key,
+                file=file_bytes,
+                file_options={"content-type": mimetype, "upsert": "false"},
+            )
+            updates["image_url"] = new_key
+            old_key = extract_storage_key_for_bucket(existing.get("image_url") or "", SUPABASE_BUCKET)
+            if old_key and old_key.startswith("banners/") and old_key != new_key:
+                try:
+                    supabase.storage.from_(SUPABASE_BUCKET).remove([old_key])
+                except Exception:
+                    pass
+        except Exception as exc:
+            print("Banner image update failed:", exc)
+            return jsonify({"error": "Banner görseli yüklenemedi."}), 500
+
+    try:
+        response = supabase.table("banners").update(updates).eq("id", banner_id).execute()
+        updated = getattr(response, "data", []) or []
+        row = dict(updated[0] if updated else {**existing, **updates})
+        if row.get("image_url"):
+            row["image_path"] = row["image_url"]
+            row["image_url"] = build_image_url(row["image_url"]) or row["image_url"]
+        return jsonify(row)
+    except Exception as exc:
+        print("Banner update failed:", exc)
+        return jsonify({"error": "Banner güncellenemedi."}), 500
+
+
 @app.route("/api/campaigns", methods=["POST", "GET"])
 def campaigns() -> Any:
     if not supabase:
