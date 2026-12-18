@@ -45,6 +45,9 @@ def signed_value(field, value):
     return str(value)
 
 
+NO_PAYMENT_CODES = {"5122", "5115"}
+
+
 def provider(settings, path, body):
     mode, key, secret = settings
     base = "https://api.iyzipay.com" if mode == "live" else "https://sandbox-api.iyzipay.com"
@@ -59,6 +62,13 @@ def provider(settings, path, body):
     result.raise_for_status()
     data = result.json(parse_float=Decimal)
     if data.get("status") != "success":
+        if path == DETAIL and str(data.get("errorCode") or "") in NO_PAYMENT_CODES:
+            return {
+                "status": "no_payment",
+                "errorCode": str(data.get("errorCode") or ""),
+                "conversationId": body["conversationId"],
+                "token": body.get("token"),
+            }
         raise ValueError(f"provider declined request: {data.get('errorCode')} {data.get('errorMessage')}")
     fields = ["conversationId", "token"] if path == INIT else [
         "paymentStatus", "paymentId", "currency", "basketId", "conversationId", "paidPrice", "price", "token"
@@ -322,7 +332,12 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         if row["token"]:
             try:
                 result = provider(cfg, DETAIL, {"locale": "tr", "conversationId": row["id"], "token": row["token"]})
-                state = payment_state(row, result)
+                if result.get("status") == "no_payment":
+                    # iyzico confirmed no payment exists for this token (5122/5115).
+                    # Tokens expire after ~25-30 min; expire stale ones so the user isn't stuck.
+                    state = "expired" if age > timedelta(minutes=25) else "pending"
+                else:
+                    state = payment_state(row, result)
             except (httpx.HTTPError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
                 app.logger.warning("Checkout reconcile unverified for %s: %s", row["id"], exc)
                 # A timeout or invalid signature cannot prove that no charge took place.

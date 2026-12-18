@@ -184,3 +184,35 @@ class CheckoutTests(unittest.TestCase):
         )
         result = pay.provider(self.settings, pay.DETAIL, {"conversationId": self.ref, "token": "xyz"})
         self.assertEqual(pay.payment_state(self.payment, result), "pending")
+
+    @patch.object(pay.httpx, "post")
+    def test_detail_5122_fresh_stays_pending_and_stale_expires(self, post):
+        self.login()
+        post.return_value = httpx.Response(
+            200,
+            json={"status": "failure", "errorCode": "5122", "errorMessage": "Ödeme bilgisi bulunamadı"},
+            request=httpx.Request("POST", "https://example.com"),
+        )
+        table = self.db.table.return_value
+        # Stale payment (from 2026-12-01) -> should expire cleanly
+        stale = dict(self.payment)
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [stale]
+        table.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            dict(stale, state="expired")
+        ]
+        r = self.client.post("/api/checkout/status/" + self.ref)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["state"], "expired")
+
+        # Fresh payment (created just now) -> should stay pending so user can resume
+        from datetime import datetime, timezone
+        fresh = dict(
+            self.payment,
+            page_url="https://sandbox-cpp.iyzipay.com?token=xyz",
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [fresh]
+        table.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [fresh]
+        r2 = self.client.post("/api/checkout/status/" + self.ref)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json["state"], "pending")
