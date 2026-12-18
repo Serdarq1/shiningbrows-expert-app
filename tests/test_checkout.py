@@ -216,3 +216,144 @@ class CheckoutTests(unittest.TestCase):
         r2 = self.client.post("/api/checkout/status/" + self.ref)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.json["state"], "pending")
+
+    def test_discount_lines_exact_penny_sum(self):
+        lines = [
+            {"product_id": 1, "name": "A", "qty": 1, "unit_price": 33.33, "line_total": 33.33},
+            {"product_id": 2, "name": "B", "qty": 1, "unit_price": 33.33, "line_total": 33.33},
+            {"product_id": 3, "name": "C", "qty": 1, "unit_price": 33.34, "line_total": 33.34},
+        ]
+        out = pay.discount_lines(lines, 10000, 1500)
+        total_cents = sum(int(round(x["line_total"] * 100)) for x in out)
+        self.assertEqual(total_cents, 8500)
+        self.assertTrue(all(x["line_total"] > 0 for x in out))
+
+    @patch.object(pay, "provider")
+    def test_promo_code_quote_and_start_percent(self, provider):
+        self.login()
+        promo_row = {
+            "id": 1,
+            "code": "SHINING20",
+            "discount_type": "percent",
+            "discount_value": 20,
+            "min_order_amount": 1000,
+            "max_uses": 50,
+            "uses_count": 3,
+            "expires_at": None,
+            "active": True,
+        }
+        table = self.db.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            promo_row
+        ]
+        r = self.client.post("/api/checkout/quote", json={"items": self.items, "promo_code": " shining20 "})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["promo_code"], "SHINING20")
+        self.assertEqual(r.json["subtotal_cents"], 250100)
+        self.assertEqual(r.json["discount_cents"], 50020)
+        self.assertEqual(r.json["cents"], 200080)
+
+        table.update.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+            dict(self.payment, amount="2000.80", page_url="https://sandbox-cpp.iyzipay.com/test")
+        ]
+        provider.return_value = {"token": "xyz", "paymentPageUrl": "https://sandbox-cpp.iyzipay.com/test"}
+        address = dict(name="Private Recipient", phone="0532 111 22 33", address="Private address", city="İzmir")
+        s = self.client.post(
+            "/api/checkout/start",
+            json={
+                **address,
+                "items": self.items,
+                "cents": 200080,
+                "promo_code": "SHINING20",
+                "attempt": r.json["attempt"],
+            },
+        )
+        self.assertEqual(s.status_code, 200)
+        payload = provider.call_args.args[2]
+        self.assertEqual(payload["paidPrice"], "2000.80")
+        self.assertEqual(payload["price"], "2000.80")
+        basket_sum = sum(float(b["price"]) for b in payload["basketItems"])
+        self.assertAlmostEqual(basket_sum, 2000.80, places=2)
+
+    def test_promo_code_rejects_expired_and_maxed(self):
+        self.login()
+        table = self.db.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {
+                "id": 2,
+                "code": "OLD10",
+                "discount_type": "percent",
+                "discount_value": 10,
+                "min_order_amount": 0,
+                "max_uses": None,
+                "uses_count": 0,
+                "expires_at": "2020-01-01T00:00:00Z",
+                "active": True,
+            }
+        ]
+        r = self.client.post("/api/checkout/quote", json={"items": self.items, "promo_code": "OLD10"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("süresi dolmuş", r.json["error"])
+
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {
+                "id": 3,
+                "code": "FULL10",
+                "discount_type": "fixed",
+                "discount_value": 250,
+                "min_order_amount": 0,
+                "max_uses": 5,
+                "uses_count": 5,
+                "expires_at": None,
+                "active": True,
+            }
+        ]
+        r2 = self.client.post("/api/checkout/quote", json={"items": self.items, "promo_code": "FULL10"})
+        self.assertEqual(r2.status_code, 400)
+        self.assertIn("limit", r2.json["error"])
+
+    def test_admin_promo_crud_requires_admin(self):
+        self.login()
+        self.assertEqual(self.client.get("/api/promo-codes").status_code, 403)
+        self.assertEqual(self.client.post("/api/admin/push", json={"title": "Hi", "body": "Sale!"}).status_code, 403)
+
+        self.user["role"] = "admin"
+        table = self.db.table.return_value
+        table.insert.return_value.execute.return_value.data = [
+            {"id": 10, "code": "VIP15", "discount_type": "percent", "discount_value": 15.0, "active": True}
+        ]
+        r = self.client.post(
+            "/api/promo-codes",
+            json={"code": "vip15", "discount_type": "percent", "discount_value": 15},
+        )
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json["code"], "VIP15")
+
+    @patch.object(pay.httpx, "post")
+    def test_admin_push_sends_and_cleans_invalid_tokens(self, post):
+        self.login()
+        self.user["role"] = "admin"
+        table = self.db.table.return_value
+        table.select.return_value.eq.return_value.execute.return_value.data = [
+            {"student_id": 1, "push_token": "ExponentPushToken[validToken12345]"},
+            {"student_id": 2, "push_token": "ExponentPushToken[staleToken67890]"},
+            {"student_id": 3, "push_token": "bad-token"},
+        ]
+        post.return_value = httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"status": "ok", "id": "ticket-1"},
+                    {"status": "error", "details": {"error": "DeviceNotRegistered"}},
+                ]
+            },
+            request=httpx.Request("POST", pay.EXPO_PUSH_URL),
+        )
+        r = self.client.post(
+            "/api/admin/push",
+            json={"title": "Sürpriz İndirim", "body": "VIP15 koduyla %15 indirim!", "promo_code": "VIP15"},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json, {"sent": 1, "failed": 1, "total_recipients": 2})
+        # Stale token should have been cleared
+        table.update.assert_called_with({"push": False, "push_token": None})

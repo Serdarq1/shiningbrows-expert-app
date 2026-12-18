@@ -155,6 +155,128 @@ def quote(db, items):
     return lines, cents
 
 
+EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
+EXPO_TOKEN_RE = re.compile(r"Expo(?:nent)?PushToken\[[A-Za-z0-9_-]{8,150}\]")
+PROMO_CODE_RE = re.compile(r"[A-Z0-9_-]{3,32}")
+
+
+def normalize_promo(raw):
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        return None
+    return raw.strip().upper()
+
+
+def apply_promo(db, subtotal_cents, raw_code):
+    code = normalize_promo(raw_code)
+    if code == "":
+        return None, 0, None
+    if code is None or not PROMO_CODE_RE.fullmatch(code):
+        return None, 0, "Geçersiz promosyon kodu."
+    try:
+        rows = db.table("promo_codes").select("*").eq("code", code).eq("active", True).limit(1).execute().data
+    except Exception:
+        return None, 0, "Promosyon kodu şu an doğrulanamıyor."
+    row = next(iter(rows), None)
+    if not row:
+        return None, 0, "Promosyon kodu geçersiz veya aktif değil."
+    expires_at = row.get("expires_at")
+    if expires_at:
+        try:
+            exp = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= datetime.now(timezone.utc):
+                return None, 0, "Bu promosyon kodunun süresi dolmuş."
+        except ValueError:
+            pass
+    max_uses = row.get("max_uses")
+    uses_count = int(row.get("uses_count") or 0)
+    if max_uses is not None and uses_count >= int(max_uses):
+        return None, 0, "Bu promosyon kodu kullanım limitine ulaşmış."
+    min_cents = int(Decimal(str(row.get("min_order_amount") or 0)) * 100)
+    if subtotal_cents < min_cents:
+        min_tl = f"{Decimal(min_cents) / 100:,.0f}".replace(",", ".")
+        return None, 0, f"Bu kod en az {min_tl} ₺ siparişlerde geçerlidir."
+    dtype = row.get("discount_type")
+    dval = Decimal(str(row.get("discount_value") or 0))
+    if dtype == "percent":
+        discount_cents = int((Decimal(subtotal_cents) * dval / Decimal(100)).to_integral_value())
+    elif dtype == "fixed":
+        discount_cents = int(dval * 100)
+    else:
+        return None, 0, "Geçersiz promosyon kodu."
+    # iyzico requires paidPrice >= 1.00 TRY (100 cents) and positive line items
+    min_total = max(100, len(rows))
+    discount_cents = min(discount_cents, max(0, subtotal_cents - min_total))
+    if discount_cents <= 0:
+        return None, 0, "Bu sipariş için indirim uygulanamadı."
+    return code, discount_cents, None
+
+
+def discount_lines(lines, subtotal_cents, discount_cents):
+    if discount_cents <= 0 or subtotal_cents <= 0 or not lines:
+        return lines
+    orig = [int(round(line["line_total"] * 100)) for line in lines]
+    # Keep at least 1 cent per basket item for iyzico
+    max_deductible = sum(max(0, c - 1) for c in orig)
+    target = min(discount_cents, max_deductible)
+    shares = [min(max(0, c - 1), (target * c) // subtotal_cents) for c in orig]
+    rem = target - sum(shares)
+    if rem > 0:
+        order = sorted(range(len(orig)), key=lambda i: orig[i] - shares[i], reverse=True)
+        for idx in order:
+            if rem <= 0:
+                break
+            headroom = (orig[idx] - 1) - shares[idx]
+            if headroom > 0:
+                add = min(rem, headroom)
+                shares[idx] += add
+                rem -= add
+    out = []
+    for line, c, s in zip(lines, orig, shares):
+        new_cents = c - s
+        out.append({**line, "line_total": new_cents / 100})
+    return out
+
+
+def send_expo_push(tokens, title, body_text, extra_data=None):
+    sent = 0
+    failed = 0
+    invalid_tokens = []
+    for i in range(0, len(tokens), 100):
+        batch = tokens[i:i + 100]
+        messages = [
+            {
+                "to": tok,
+                "sound": "default",
+                "title": title,
+                "body": body_text,
+                **({"data": extra_data} if extra_data else {}),
+            }
+            for tok in batch
+        ]
+        res = httpx.post(
+            EXPO_PUSH_URL,
+            json=messages,
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            timeout=15,
+        )
+        res.raise_for_status()
+        payload = res.json()
+        tickets = payload.get("data") if isinstance(payload, dict) else []
+        for tok, ticket in zip(batch, tickets):
+            if isinstance(ticket, dict) and ticket.get("status") == "ok":
+                sent += 1
+            else:
+                failed += 1
+                err = (ticket.get("details") or {}).get("error") if isinstance(ticket, dict) else None
+                if err == "DeviceNotRegistered":
+                    invalid_tokens.append(tok)
+    return sent, failed, invalid_tokens
+
+
 def register(app, get_student, get_db, can_price, notify, order_number):
     api = Blueprint("checkout", __name__, url_prefix="/api/checkout")
 
@@ -241,18 +363,37 @@ def register(app, get_student, get_db, can_price, notify, order_number):
     def quotes():
         return URLSafeTimedSerializer(current_app.secret_key, salt="expert-checkout-v1")
 
-    def fingerprint(user, mode, lines):
-        return hashlib.sha256(json.dumps([user["id"], mode, lines], sort_keys=True).encode()).hexdigest()
+    def fingerprint(user, mode, lines, promo_code=None):
+        parts = [user["id"], mode, lines]
+        if promo_code:
+            parts.append(promo_code)
+        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
     @api.post("/quote")
     def get_quote():
         user = account()
         if not can_price(user):
             abort(403)
-        items, cents = quote(get_db(), body().get("items"))
+        data = body()
+        db = get_db()
+        items, subtotal_cents = quote(db, data.get("items"))
+        promo_code, discount_cents, promo_error = apply_promo(db, subtotal_cents, data.get("promo_code"))
+        if promo_error:
+            return jsonify(error=promo_error), 400
+        final_items = discount_lines(items, subtotal_cents, discount_cents)
+        cents = subtotal_cents - discount_cents
         cfg = config()
-        attempt = quotes().dumps([str(uuid4()), fingerprint(user, cfg[0], items)]) if cfg else None
-        return jsonify(items=items, cents=cents, shipping=0, currency="TRY", attempt=attempt)
+        attempt = quotes().dumps([str(uuid4()), fingerprint(user, cfg[0], final_items, promo_code)]) if cfg else None
+        return jsonify(
+            items=final_items,
+            subtotal_cents=subtotal_cents,
+            discount_cents=discount_cents,
+            promo_code=promo_code,
+            cents=cents,
+            shipping=0,
+            currency="TRY",
+            attempt=attempt,
+        )
 
     @api.post("/start")
     def start():
@@ -261,7 +402,12 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             abort(403)
         data = body()
         address = delivery(data)
-        lines, cents = quote(db, data.get("items"))
+        raw_lines, subtotal_cents = quote(db, data.get("items"))
+        promo_code, discount_cents, promo_error = apply_promo(db, subtotal_cents, data.get("promo_code"))
+        if promo_error:
+            return jsonify(error=promo_error), 409
+        lines = discount_lines(raw_lines, subtotal_cents, discount_cents)
+        cents = subtotal_cents - discount_cents
         if data.get("cents") != cents:
             abort(409)
         identity = data.get("identity") if cfg[0] == "live" else "11111111111"
@@ -280,7 +426,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             ref, expected = quotes().loads(data.get("attempt") or "", max_age=900)
         except (BadData, TypeError, ValueError):
             abort(409)
-        if expected != fingerprint(user, cfg[0], lines):
+        if expected != fingerprint(user, cfg[0], lines, promo_code):
             abort(409)
         total = f"{Decimal(cents)/100:.2f}"
         name, surname = address["name"].rsplit(None, 1)
@@ -302,13 +448,27 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                              "itemType": "PHYSICAL", "category1": "Kozmetik",
                              "price": f'{p["line_total"]:.2f}'} for p in lines]
         }
+        insert_row = {"id": ref, "student_id": user["id"], "mode": cfg[0],
+                      "delivery": address, "amount": total, "items": lines}
+        if promo_code:
+            insert_row["promo_code"] = promo_code
+            insert_row["discount_amount"] = f"{Decimal(discount_cents)/100:.2f}"
         try:
-            db.table(TABLE).insert({"id": ref, "student_id": user["id"], "mode": cfg[0],
-                                    "delivery": address, "amount": total, "items": lines}).execute()
+            db.table(TABLE).insert(insert_row).execute()
         except Exception as exc:
             if getattr(exc, "code", None) == "23505":
                 abort(409)
-            abort(503)
+            if promo_code and "promo_code" in str(exc):
+                insert_row.pop("promo_code", None)
+                insert_row.pop("discount_amount", None)
+                try:
+                    db.table(TABLE).insert(insert_row).execute()
+                except Exception as exc2:
+                    if getattr(exc2, "code", None) == "23505":
+                        abort(409)
+                    abort(503)
+            else:
+                abort(503)
         try:
             reply = provider(cfg, INIT, payload)
             url = reply["paymentPageUrl"]
@@ -350,6 +510,15 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             if state == "paid":
                 ref = db.rpc("complete_expert_payment", {"p_id": row["id"], "p_payment": str(result["paymentId"]),
                              "p_amount": row["amount"], "p_mode": cfg[0]}).execute().data
+                if ref and row.get("promo_code"):
+                    try:
+                        promo = find("promo_codes", code=row["promo_code"])
+                        if promo:
+                            db.table("promo_codes").update(
+                                {"uses_count": int(promo.get("uses_count") or 0) + 1}
+                            ).eq("id", promo["id"]).execute()
+                    except Exception:
+                        app.logger.warning("Could not increment promo usage for %s", row.get("promo_code"))
                 if ref and cfg[0] == "live":
                     try:
                         user = find("shining_brows_student_database", id=row["student_id"])
@@ -398,3 +567,122 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         return jsonify(ok=True)
 
     app.register_blueprint(api)
+
+    def require_admin():
+        user = account()
+        if user.get("role") not in ("admin", "master"):
+            abort(403)
+        return user
+
+    @app.route("/api/promo-codes", methods=["GET", "POST"])
+    def promo_codes_collection():
+        require_admin()
+        db = get_db()
+        if request.method == "GET":
+            try:
+                rows = db.table("promo_codes").select("*").order("created_at", desc=True).execute().data
+            except Exception:
+                return jsonify([])
+            return jsonify(rows or [])
+        data = body()
+        code = normalize_promo(data.get("code"))
+        if not code or not PROMO_CODE_RE.fullmatch(code):
+            return jsonify(error="Kod 3-32 karakter olmalı (harf, rakam, - veya _)."), 400
+        dtype = data.get("discount_type")
+        if dtype not in ("percent", "fixed"):
+            return jsonify(error="İndirim türü 'percent' veya 'fixed' olmalı."), 400
+        try:
+            dval = Decimal(str(data.get("discount_value")))
+        except Exception:
+            return jsonify(error="Geçerli bir indirim değeri girin."), 400
+        if dval <= 0 or (dtype == "percent" and dval > 90):
+            return jsonify(error="Yüzde indirim 1-90 arasında, tutar 0'dan büyük olmalı."), 400
+        try:
+            min_order = Decimal(str(data.get("min_order_amount") or 0))
+            if min_order < 0:
+                raise ValueError
+        except Exception:
+            return jsonify(error="Geçerli bir minimum sipariş tutarı girin."), 400
+        max_uses_raw = data.get("max_uses")
+        max_uses = None
+        if max_uses_raw not in (None, ""):
+            try:
+                max_uses = int(max_uses_raw)
+                if max_uses <= 0:
+                    raise ValueError
+            except Exception:
+                return jsonify(error="Kullanım limiti pozitif bir tam sayı olmalı."), 400
+        expires_at = data.get("expires_at")
+        if expires_at in (None, ""):
+            expires_at = None
+        elif not isinstance(expires_at, str):
+            return jsonify(error="Geçersiz son kullanma tarihi."), 400
+        row = {
+            "code": code,
+            "discount_type": dtype,
+            "discount_value": float(dval),
+            "min_order_amount": float(min_order),
+            "max_uses": max_uses,
+            "expires_at": expires_at,
+            "active": bool(data.get("active", True)),
+        }
+        try:
+            created = db.table("promo_codes").insert(row).execute().data[0]
+        except Exception as exc:
+            if getattr(exc, "code", None) == "23505" or "duplicate" in str(exc).lower():
+                return jsonify(error="Bu promosyon kodu zaten mevcut."), 409
+            return jsonify(error="Promosyon kodu kaydedilemedi."), 503
+        return jsonify(created), 201
+
+    @app.route("/api/promo-codes/<int:promo_id>", methods=["PATCH", "DELETE"])
+    def promo_code_item(promo_id):
+        require_admin()
+        db = get_db()
+        if request.method == "DELETE":
+            db.table("promo_codes").delete().eq("id", promo_id).execute()
+            return jsonify(ok=True)
+        data = body()
+        patch = {}
+        if "active" in data:
+            patch["active"] = bool(data["active"])
+        if not patch:
+            abort(400)
+        res = db.table("promo_codes").update(patch).eq("id", promo_id).execute().data
+        if not res:
+            abort(404)
+        return jsonify(res[0])
+
+    @app.post("/api/admin/push")
+    def admin_send_push():
+        require_admin()
+        data = body()
+        title = (data.get("title") or "").strip() if isinstance(data.get("title"), str) else ""
+        message = (data.get("body") or "").strip() if isinstance(data.get("body"), str) else ""
+        promo_code = normalize_promo(data.get("promo_code")) or None
+        if not 2 <= len(title) <= 80 or not 2 <= len(message) <= 240:
+            return jsonify(error="Başlık (2-80) ve mesaj (2-240 karakter) zorunludur."), 400
+        db = get_db()
+        rows = db.table("expert_campaign_choices").select("student_id,push_token").eq("push", True).execute().data or []
+        tokens = []
+        seen = set()
+        for r in rows:
+            tok = r.get("push_token")
+            if isinstance(tok, str) and EXPO_TOKEN_RE.fullmatch(tok) and tok not in seen:
+                seen.add(tok)
+                tokens.append(tok)
+        if not tokens:
+            return jsonify(sent=0, failed=0, total_recipients=0)
+        extra = {"promo_code": promo_code} if promo_code else None
+        try:
+            sent, failed, invalid_tokens = send_expo_push(tokens, title, message, extra)
+        except Exception as exc:
+            app.logger.warning("Expo push send failed: %s", exc)
+            return jsonify(error="Bildirim servisi şu an yanıt vermiyor."), 502
+        for bad_tok in invalid_tokens:
+            try:
+                db.table("expert_campaign_choices").update({"push": False, "push_token": None}).eq(
+                    "push_token", bad_tok
+                ).execute()
+            except Exception:
+                pass
+        return jsonify(sent=sent, failed=failed, total_recipients=len(tokens))
