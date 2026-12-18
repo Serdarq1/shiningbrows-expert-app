@@ -3512,6 +3512,9 @@ def product_detail(product_id: str) -> Any:
     
 
 
+from rewards import register as register_rewards
+register_rewards(app, lambda: get_current_student(strict=True), lambda: supabase)
+
 from portfolio import register as register_portfolio
 register_portfolio(app, lambda: supabase, lambda: get_current_student(), build_image_url)
 
