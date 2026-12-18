@@ -164,3 +164,23 @@ class CheckoutTests(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 409)
         provider.assert_not_called()
+
+    @patch.object(pay.httpx, "post")
+    def test_unpaid_init_detail_stays_pending_without_payment_id(self, post):
+        init_payload = {
+            "status": "success",
+            "conversationId": self.ref,
+            "token": "xyz",
+            "paymentStatus": None,
+            "paymentId": None,
+            "currency": None,
+            "basketId": None,
+            "paidPrice": None,
+            "price": None,
+        }
+        init_payload["signature"] = pay.digest("test-secret", f"::::{self.ref}:::xyz")
+        post.return_value = httpx.Response(
+            200, json=init_payload, request=httpx.Request("POST", "https://example.com")
+        )
+        result = pay.provider(self.settings, pay.DETAIL, {"conversationId": self.ref, "token": "xyz"})
+        self.assertEqual(pay.payment_state(self.payment, result), "pending")

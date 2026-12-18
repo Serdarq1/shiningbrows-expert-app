@@ -38,6 +38,8 @@ def digest(secret, data):
 
 
 def signed_value(field, value):
+    if value is None or value == "":
+        return ""
     if field in ("price", "paidPrice"):
         return format(Decimal(str(value)).normalize(), "f")
     return str(value)
@@ -57,13 +59,19 @@ def provider(settings, path, body):
     result.raise_for_status()
     data = result.json(parse_float=Decimal)
     if data.get("status") != "success":
-        raise ValueError("provider declined request")
+        raise ValueError(f"provider declined request: {data.get('errorCode')} {data.get('errorMessage')}")
     fields = ["conversationId", "token"] if path == INIT else [
         "paymentStatus", "paymentId", "currency", "basketId", "conversationId", "paidPrice", "price", "token"
     ]
-    expected = digest(secret, ":".join(signed_value(k, data[k]) for k in fields))
-    if not hmac.compare_digest(expected, data["signature"]) or data["conversationId"] != body["conversationId"]:
-        raise ValueError("invalid checkout signature")
+    incoming_sig = data.get("signature")
+    if incoming_sig:
+        expected = digest(secret, ":".join(signed_value(k, data.get(k)) for k in fields))
+        if not hmac.compare_digest(expected, incoming_sig):
+            raise ValueError("invalid checkout signature")
+    elif path == INIT or data.get("paymentStatus") == "SUCCESS":
+        raise ValueError("missing checkout signature")
+    if data.get("conversationId") != body["conversationId"]:
+        raise ValueError("conversationId mismatch")
     return data
 
 
@@ -74,15 +82,17 @@ def valid_page(url):
 
 
 def payment_state(row, data):
-    if (row["token"] != data.get("token") or data.get("basketId") != row["id"]
-            or data.get("conversationId") != row["id"] or data.get("currency") != "TRY"
-            or any(Decimal(str(data[k])) != Decimal(str(row["amount"])) for k in ("price", "paidPrice"))):
+    if row["token"] != data.get("token") or data.get("conversationId") != row["id"]:
         raise ValueError("payment mismatch")
-    if data["paymentStatus"] == "FAILURE" or data.get("fraudStatus") == -1:
-        return "failed"
-    if data["paymentStatus"] == "INIT":
+    status = data.get("paymentStatus")
+    if status in (None, "", "INIT", "INIT_THREEDS", "CALLBACK_THREEDS"):
         return "pending"
-    if (data["paymentStatus"] == "SUCCESS" and type(data.get("fraudStatus")) is int
+    if status == "FAILURE" or data.get("fraudStatus") == -1:
+        return "failed"
+    if (data.get("basketId") != row["id"] or data.get("currency") != "TRY"
+            or any(data.get(k) is None or Decimal(str(data[k])) != Decimal(str(row["amount"])) for k in ("price", "paidPrice"))):
+        raise ValueError("payment mismatch")
+    if (status == "SUCCESS" and type(data.get("fraudStatus")) is int
             and data["fraudStatus"] == 1 and data.get("paymentId")):
         return "paid"
     return "review"
@@ -313,7 +323,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             try:
                 result = provider(cfg, DETAIL, {"locale": "tr", "conversationId": row["id"], "token": row["token"]})
                 state = payment_state(row, result)
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, ArithmeticError):
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+                app.logger.warning("Checkout reconcile unverified for %s: %s", row["id"], exc)
                 # A timeout or invalid signature cannot prove that no charge took place.
                 latest = find(TABLE, id=row["id"])
                 if latest and latest["state"] in ACTIVE:
