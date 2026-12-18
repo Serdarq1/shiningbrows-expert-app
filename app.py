@@ -1056,6 +1056,59 @@ def send_order_emails(
     return result
 
 
+ORDER_STATUS_MAP = {
+    "new": "preparing",
+    "pending": "preparing",
+    "preparing": "preparing",
+    "hazırlanıyor": "preparing",
+    "hazirlaniyor": "preparing",
+    "shipped": "shipped",
+    "kargoda": "shipped",
+    "kargoya verildi": "shipped",
+    "kargoya_verildi": "shipped",
+    "delivered": "delivered",
+    "completed": "delivered",
+    "ulaşıldı": "delivered",
+    "ulasildi": "delivered",
+    "teslim edildi": "delivered",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "iptal": "cancelled",
+}
+
+
+@app.route("/api/orders/<int:order_id>/status", methods=["POST"])
+def api_order_update_status(order_id: int) -> Any:
+    student = get_current_student()
+    if not student:
+        return jsonify({"error": "Oturum bulunamadı"}), 401
+    if student.get("role") not in ELEVATED_ROLES:
+        return jsonify({"error": "Yetkisiz işlem"}), 403
+    if not supabase:
+        return jsonify({"error": "Supabase yapılandırması eksik."}), 500
+    payload = request.get_json() or {}
+    raw = str(payload.get("status") or "").strip().lower()
+    normalized = ORDER_STATUS_MAP.get(raw)
+    if not normalized:
+        return jsonify({"error": "Geçersiz sipariş durumu."}), 400
+    try:
+        response = (
+            supabase.table("orders")
+            .update({"status": normalized})
+            .eq("id", order_id)
+            .execute()
+        )
+        updated = getattr(response, "data", []) or []
+        if not updated:
+            return jsonify({"error": "Sipariş bulunamadı."}), 404
+        row = dict(updated[0])
+        row["order_number"] = format_order_number(row.get("id"))
+        return jsonify(row), 200
+    except Exception as exc:
+        print("Order status update failed:", exc)
+        return jsonify({"error": "Sipariş durumu güncellenemedi."}), 500
+
+
 @app.route("/api/orders", methods=["POST", "GET"])
 def api_orders() -> Any:
     if request.method == "GET":
