@@ -50,7 +50,7 @@
                 </tr>
                 <tr>
                   <td style="padding:0 8px 6px 0; font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#0f172a; font-weight:bold;">Telefon:</td>
-                  <td style="padding:0 0 6px 0; font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#5b6472;">{{ customer_phone }}</td>
+                  <td style="padding:0 0 6px 0; font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#5b6472;">{{ customer_phone }}{% if paid_delivery %}<br>iyzico · Ödendi · Ücretsiz kargo<br>{{ paid_delivery.address }} / {{ paid_delivery.city }}{% endif %}</td>
                 </tr>
               </table>
             </td>

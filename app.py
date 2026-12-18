@@ -1010,6 +1010,7 @@ def send_order_emails(
             "customer_name": student.get("name") or "-",
             "customer_email": student.get("email") or "-",
             "customer_phone": student.get("phone") or "-",
+            "paid_delivery": student.get("paid_delivery"),
             "items": [
                 {
                     "name": item["name"],
@@ -1089,6 +1090,18 @@ def api_orders() -> Any:
             items = getattr(response, "data", []) or []
             for item in items:
                 item["order_number"] = format_order_number(item.get("id"))
+            if items:
+                try:
+                    payments = (supabase.table("expert_payments").select("order_id,student_id,delivery,amount")
+                                .eq("mode", "live").eq("state", "paid")
+                                .in_("order_id", [str(i["id"]) for i in items]).execute().data)
+                    paid = {p["order_id"]: p for p in payments}
+                    for item in items:
+                        payment = paid.get(str(item["id"]))
+                        if payment and (student.get("role") == "admin" or payment["student_id"] == student["id"]):
+                            item.update(delivery=payment["delivery"], paid_amount=payment["amount"])
+                except Exception:
+                    app.logger.warning("Payment details unavailable for order history")
             if is_admin and items:
                 student_ids = {item.get("student_id") for item in items if item.get("student_id") is not None}
                 if student_ids:
@@ -2736,30 +2749,75 @@ def campaigns() -> Any:
                 return jsonify({"error": "Oturum bulunamadı"}), 401
             if student.get("role") not in ELEVATED_ROLES:
                 return jsonify({"error": "Yetkisiz işlem"}), 403
-            payload = request.get_json() or {}
+            payload = request.get_json() if request.is_json else request.form
             name = (payload.get("name") or payload.get("title") or "").strip()
             description = (payload.get("description") or "").strip()
             starts_at = (payload.get("starts_at") or payload.get("valid_from") or "").strip()
             ends_at = (payload.get("ends_at") or payload.get("valid_to") or "").strip()
             if not name or not description or not starts_at or not ends_at:
                 return jsonify({"error": "Kampanya bilgileri eksik."}), 400
-            record = {
+
+            image_key = (payload.get("image_url") or "").strip()
+            image = request.files.get("image")
+            if image:
+                filename = image.filename or ""
+                extension = os.path.splitext(filename)[1] or ".jpg"
+                mimetype = image.mimetype or "application/octet-stream"
+                if not mimetype.startswith("image/") and extension.lower() not in {".heic", ".heif"}:
+                    return jsonify({"error": "Lütfen geçerli bir resim dosyası yükleyin."}), 400
+                file_bytes = image.read()
+                if not file_bytes:
+                    return jsonify({"error": "Dosya boş görünüyor."}), 400
+                file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
+                image_key = f"campaigns/{uuid.uuid4().hex}{extension}"
+                try:
+                    supabase.storage.from_(SUPABASE_BUCKET).upload(
+                        path=image_key,
+                        file=file_bytes,
+                        file_options={"content-type": mimetype, "upsert": "false"},
+                    )
+                except Exception as exc:
+                    print("Campaign image upload failed:", exc)
+                    return jsonify({"error": "Kampanya görseli yüklenemedi."}), 500
+
+            record: Dict[str, Any] = {
                 "name": name,
                 "description": description,
                 "starts_at": starts_at,
                 "ends_at": ends_at,
             }
-            response = supabase.table("campaigns").insert(record).execute()
+            if image_key:
+                record["image_url"] = image_key
+            try:
+                response = supabase.table("campaigns").insert(record).execute()
+            except Exception as exc:
+                if "image_url" in record and "image_url" in str(exc):
+                    record.pop("image_url", None)
+                    response = supabase.table("campaigns").insert(record).execute()
+                else:
+                    raise
             inserted = getattr(response, "data", []) or []
-            return jsonify(inserted[0] if inserted else record), 201
+            row = dict(inserted[0] if inserted else record)
+            if row.get("image_url"):
+                row["image_path"] = row["image_url"]
+                row["image_url"] = build_image_url(row["image_url"]) or row["image_url"]
+            return jsonify(row), 201
+
         response = (
             supabase.table("campaigns")
-            .select("id,name,description,starts_at,ends_at")
+            .select("*")
             .order("starts_at", desc=False)
             .execute()
         )
-        campaigns = getattr(response, "data", []) or []
-        return jsonify(campaigns), 200
+        rows = getattr(response, "data", []) or []
+        formatted = []
+        for item in rows:
+            entry = dict(item)
+            if entry.get("image_url"):
+                entry["image_path"] = entry["image_url"]
+                entry["image_url"] = build_image_url(entry["image_url"]) or entry["image_url"]
+            formatted.append(entry)
+        return jsonify(formatted), 200
     except Exception as e:
         print("Failed to fetch campaigns", e)
         return jsonify([]), 500
@@ -2776,30 +2834,68 @@ def campaigns_update_delete(campaign_id: int) -> Any:
         return jsonify({"error": "Supabase yapılandırması eksik."}), 500
 
     if request.method == "PUT":
-        payload = request.get_json() or {}
+        payload = request.get_json() if request.is_json else request.form
         name = (payload.get("name") or payload.get("title") or "").strip()
         description = (payload.get("description") or "").strip()
         starts_at = (payload.get("starts_at") or payload.get("valid_from") or "").strip()
         ends_at = (payload.get("ends_at") or payload.get("valid_to") or "").strip()
         if not name or not description or not starts_at or not ends_at:
             return jsonify({"error": "Kampanya bilgileri eksik."}), 400
-        updates = {
+        updates: Dict[str, Any] = {
             "name": name,
             "description": description,
             "starts_at": starts_at,
             "ends_at": ends_at,
         }
+        image = request.files.get("image")
+        if image:
+            filename = image.filename or ""
+            extension = os.path.splitext(filename)[1] or ".jpg"
+            mimetype = image.mimetype or "application/octet-stream"
+            if not mimetype.startswith("image/") and extension.lower() not in {".heic", ".heif"}:
+                return jsonify({"error": "Lütfen geçerli bir resim dosyası yükleyin."}), 400
+            file_bytes = image.read()
+            if not file_bytes:
+                return jsonify({"error": "Dosya boş görünüyor."}), 400
+            file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
+            image_key = f"campaigns/{uuid.uuid4().hex}{extension}"
+            try:
+                supabase.storage.from_(SUPABASE_BUCKET).upload(
+                    path=image_key,
+                    file=file_bytes,
+                    file_options={"content-type": mimetype, "upsert": "false"},
+                )
+            except Exception as exc:
+                print("Campaign image upload failed:", exc)
+                return jsonify({"error": "Kampanya görseli yüklenemedi."}), 500
+            updates["image_url"] = image_key
         try:
-            response = (
-                supabase.table("campaigns")
-                .update(updates)
-                .eq("id", campaign_id)
-                .execute()
-            )
+            try:
+                response = (
+                    supabase.table("campaigns")
+                    .update(updates)
+                    .eq("id", campaign_id)
+                    .execute()
+                )
+            except Exception as exc:
+                if "image_url" in updates and "image_url" in str(exc):
+                    updates.pop("image_url", None)
+                    response = (
+                        supabase.table("campaigns")
+                        .update(updates)
+                        .eq("id", campaign_id)
+                        .execute()
+                    )
+                else:
+                    raise
             updated = getattr(response, "data", []) or []
             if not updated:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
-            return jsonify(updated[0])
+            row = dict(updated[0])
+            if row.get("image_url"):
+                row["image_path"] = row["image_url"]
+                row["image_url"] = build_image_url(row["image_url"]) or row["image_url"]
+            return jsonify(row)
         except Exception as exc:
             print("Campaign update failed:", exc)
             return jsonify({"error": "Kampanya güncellenemedi."}), 500
@@ -3511,6 +3607,10 @@ def product_detail(product_id: str) -> Any:
         return jsonify({"error": "Ürün yüklenemedi."}), 500
     
 
+
+from iyzico_checkout import register as register_checkout
+register_checkout(app, lambda: get_current_student(strict=True), lambda: supabase,
+                  viewer_can_see_prices, send_order_emails, format_order_number)
 
 from rewards import register as register_rewards
 register_rewards(app, lambda: get_current_student(strict=True), lambda: supabase)
