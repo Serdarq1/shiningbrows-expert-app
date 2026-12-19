@@ -1,4 +1,5 @@
 """Hosted checkout. Only server-verified, approved payments can create orders."""
+import anniversary
 import base64
 import hashlib
 import hmac
@@ -215,6 +216,16 @@ def apply_promo(db, subtotal_cents, raw_code):
     return code, discount_cents, None
 
 
+def best_offer(db, user, subtotal, raw_code):
+    code, amount, error = apply_promo(db, subtotal, raw_code)
+    if error:
+        return None, 0, error
+    automatic = anniversary.savings(subtotal, anniversary.rate(db, user))
+    if automatic >= amount:
+        return None, automatic, None
+    return code, amount, None
+
+
 def discount_lines(lines, subtotal_cents, discount_cents):
     if discount_cents <= 0 or subtotal_cents <= 0 or not lines:
         return lines
@@ -237,7 +248,8 @@ def discount_lines(lines, subtotal_cents, discount_cents):
     out = []
     for line, c, s in zip(lines, orig, shares):
         new_cents = c - s
-        out.append({**line, "line_total": new_cents / 100})
+        out.append({**line, "line_total": new_cents / 100,
+                    "unit_price": round(new_cents / 100 / line["qty"], 2)})
     return out
 
 
@@ -377,7 +389,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         data = body()
         db = get_db()
         items, subtotal_cents = quote(db, data.get("items"))
-        promo_code, discount_cents, promo_error = apply_promo(db, subtotal_cents, data.get("promo_code"))
+        promo_code, discount_cents, promo_error = best_offer(db, user, subtotal_cents, data.get("promo_code"))
         if promo_error:
             return jsonify(error=promo_error), 400
         final_items = discount_lines(items, subtotal_cents, discount_cents)
@@ -403,7 +415,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         data = body()
         address = delivery(data)
         raw_lines, subtotal_cents = quote(db, data.get("items"))
-        promo_code, discount_cents, promo_error = apply_promo(db, subtotal_cents, data.get("promo_code"))
+        promo_code, discount_cents, promo_error = best_offer(db, user, subtotal_cents, data.get("promo_code"))
         if promo_error:
             return jsonify(error=promo_error), 409
         lines = discount_lines(raw_lines, subtotal_cents, discount_cents)
@@ -452,6 +464,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                       "delivery": address, "amount": total, "items": lines}
         if promo_code:
             insert_row["promo_code"] = promo_code
+        if discount_cents:
             insert_row["discount_amount"] = f"{Decimal(discount_cents)/100:.2f}"
         try:
             db.table(TABLE).insert(insert_row).execute()

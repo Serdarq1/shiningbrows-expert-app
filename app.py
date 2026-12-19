@@ -1,3 +1,4 @@
+import anniversary
 import base64
 import io
 import mimetypes
@@ -27,6 +28,7 @@ import jwt
 from jwt import PyJWKClient
 from dotenv import load_dotenv
 from flask import (
+    abort,
     Flask,
     jsonify,
     redirect,
@@ -1244,6 +1246,14 @@ def api_orders() -> Any:
     )
     # prices come from the products table, never from the client payload
     items, subtotal = price_order_items(items)
+    if viewer_can_see_prices(student) and items and anniversary.active():
+        percent = anniversary.rate(supabase, student)
+        if any(i["line_total"] is None for i in items):
+            abort(409)
+        cents = round(subtotal * 100)
+        discount = anniversary.savings(cents, percent)
+        items = discount_lines(items, cents, discount)
+        subtotal = (cents - discount) / 100
 
     try:
         order_record = {
@@ -2708,6 +2718,9 @@ def api_banners() -> Any:
         rows = getattr(response, "data", []) or []
         results = []
         for item in rows:
+            if (item.get("image_url") or "").endswith(anniversary.BANNER):
+                if not anniversary.active() or (not include_all and not viewer_can_see_prices(viewer)):
+                    continue
             aud = (item.get("audience") or "all").strip().lower()
             if not include_all:
                 if is_guest and aud == "experts":
@@ -3743,7 +3756,7 @@ def product_detail(product_id: str) -> Any:
     
 
 
-from iyzico_checkout import register as register_checkout
+from iyzico_checkout import discount_lines, register as register_checkout
 register_checkout(app, lambda: get_current_student(strict=True), lambda: supabase,
                   viewer_can_see_prices, send_order_emails, format_order_number)
 

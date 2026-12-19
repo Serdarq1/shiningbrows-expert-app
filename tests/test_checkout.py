@@ -8,6 +8,10 @@ import iyzico_checkout as pay
 
 class CheckoutTests(unittest.TestCase):
     def setUp(self):
+        # Existing promo fixtures model normal checkout outside the holiday window.
+        window = patch.object(pay.anniversary, "active", return_value=False)
+        self.active = window.start()
+        self.addCleanup(window.stop)
         self.app = Flask("checkout-tests")
         self.app.secret_key = "test-only-key"
         self.db = MagicMock()
@@ -38,6 +42,48 @@ class CheckoutTests(unittest.TestCase):
         self.login()
         self.db.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
         self.assertEqual(self.client.post("/api/checkout/status/"+self.ref).status_code, 404)
+
+    @patch.object(pay, "provider")
+    def test_anniversary_payment(self, provider):
+        self.login()
+        self.active.return_value = True
+        table = self.db.table.return_value
+        lookup = table.select.return_value.eq.return_value.limit.return_value.execute
+        table.update.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+            dict(self.payment, page_url="https://sandbox-cpp.iyzipay.com/test")]
+        provider.return_value = {"token": "xyz", "paymentPageUrl": "https://sandbox-cpp.iyzipay.com/test"}
+        address = dict(name="Private Recipient", phone="0532 111 22 33", address="Private address", city="İzmir")
+        for rows, total in (([], 225090), ([{"student_id": 9}], 125050)):
+            lookup.return_value.data = rows
+            req = {"items": self.items, "discount_cents": 1, "student_id": 777}
+            q = self.client.post("/api/checkout/quote", json=req).json
+            self.assertEqual(q["cents"], total)
+            self.assertEqual(q["discount_cents"], 250100-total)
+            self.assertIsNone(q["promo_code"])
+            r = self.client.post("/api/checkout/start", json={
+                **address, **req, "cents":total, "attempt":q["attempt"]})
+            self.assertEqual(r.status_code, 200)
+            payload = provider.call_args.args[2]
+            self.assertEqual(payload["paidPrice"], f"{total/100:.2f}")
+            self.assertEqual(payload["basketItems"][0]["price"], payload["paidPrice"])
+            self.assertEqual(table.insert.call_args.args[0]["discount_amount"], f"{(250100-total)/100:.2f}")
+        self.active.return_value = False
+        self.assertEqual(self.client.post("/api/checkout/start", json={
+            **address, **req, "cents":total, "attempt":q["attempt"]}).status_code, 409)
+        self.assertEqual(provider.call_count, 2)
+
+    def test_lookup_failure_blocks_payment(self):
+        self.login()
+        self.active.return_value = True
+        self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.side_effect = TimeoutError
+        self.assertEqual(self.client.post("/api/checkout/quote", json={"items":self.items}).status_code,503)
+
+    def test_anniversary_no_stacking(self):
+        self.active.return_value = True
+        with patch.object(pay, "apply_promo", return_value=("EXTRA", 2000, None)):
+            for rate, expected in [(10, ("EXTRA", 2000, None)), (50, (None, 5000, None))]:
+                with patch.object(pay.anniversary, "rate", return_value=rate):
+                    self.assertEqual(pay.best_offer(self.db, self.user, 10000, "EXTRA"), expected)
 
     def test_server_pricing_and_free_shipping(self):
         self.login()
