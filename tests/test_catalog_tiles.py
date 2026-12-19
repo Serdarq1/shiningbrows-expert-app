@@ -36,3 +36,31 @@ class PackageTiles(unittest.TestCase):
             response.close()
         self.assertEqual(client.get("/catalog/v1/Hybrid Remover.webp").status_code, 404)
         self.assertEqual(client.get("/catalog/v1/5+1 unknown.webp").status_code, 404)
+
+    def test_product_galleries(self):
+        from urllib.parse import quote, unquote
+        db = MagicMock()
+        rows = [{"name": name} for pair in PRODUCT_PAIRS for name in pair]
+        db.table.return_value.select.return_value.execute.return_value.data = rows
+        client = module.app.test_client()
+        with patch.object(module, "supabase", db):
+            catalog = client.get("/api/products").get_json()
+        self.assertEqual(len(catalog), 16)
+        seen = set()
+        for product in catalog:
+            name = product["name"]
+            gallery = product["image_urls"]
+            primary = product.get("image_url") or module.APP_BASE_URL + "/static/img/product-images/" + quote(name, safe="") + ".webp"
+            self.assertEqual(gallery[0], primary)
+            self.assertEqual([unquote(urlsplit(u).path.split("/")[-1]) for u in gallery],
+                             [name + suffix + ".webp" for suffix in ("", " 2", " 3")])
+            for url in gallery:
+                with client.get(urlsplit(url).path) as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    with Image.open(BytesIO(resp.data)) as img:
+                        img.load()
+                        self.assertEqual(img.format, "WEBP")
+                        self.assertGreaterEqual(min(img.size), 600)
+                    self.assertNotIn(resp.data, seen)
+                    seen.add(resp.data)
+        self.assertEqual(len(seen), 48)

@@ -3667,8 +3667,9 @@ def products():
                 product["image_url"] = APP_BASE_URL + url_for("static", filename=f"img/product-images/{name}.webp", v=2)
             # Build ordered, deduplicated image_urls from primary image + DB image_urls + numbered static files (e.g. "<name> 2.webp")
             gallery: List[str] = []
+            # Mirror the native encodeURIComponent fallback (notably the ampersand in Saç & Kaş).
             primary = product.get("image_url") or (
-                APP_BASE_URL + url_for("static", filename=f"img/product-images/{name}.webp") if name else ""
+                APP_BASE_URL + "/static/img/product-images/" + quote(name, safe="!~*'()") + ".webp" if name else ""
             )
             if primary:
                 gallery.append(primary)
