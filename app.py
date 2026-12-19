@@ -21,6 +21,8 @@ from http.cookiejar import CookieJar
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPSHandler
 from typing import Any, Dict, List, Optional
 
+from catalog_tiles import PACKAGES, POSITIONS, package_tile
+
 import jwt
 from jwt import PyJWKClient
 from dotenv import load_dotenv
@@ -30,6 +32,7 @@ from flask import (
     redirect,
     render_template,
     request,
+    send_file,
     send_from_directory,
     session,
     url_for,
@@ -3597,6 +3600,13 @@ def education():
         print("Failed to fetch ", e)
         return jsonify([]), 500
     
+@app.get("/catalog/v1/<name>.webp")
+def catalog_package(name):
+    if name not in PACKAGES:
+        return "", 404
+    return send_file(io.BytesIO(package_tile(name)), mimetype="image/webp", max_age=86400)
+
+
 @app.route("/api/products", methods=["POST", "GET"])
 def products():
     if not supabase:
@@ -3632,19 +3642,9 @@ def products():
             name = product.get("name") or ""
             product["category"] = ("3+1 Paketler" if name.startswith("3+1 ") else
                                    "5+1 Paketler" if name.startswith("5+1 ") else "Tekli Ürünler")
-        # Keep each matching pair adjacent in the two-column mobile catalog.
-        pairs = (
-            ("Saç & Kaş Vitamini", "3+1 Shining Vitamin"),
-            ("Hybrid Remover", "3+1 Shining Remover"),
-            ("Brow Henna Dark", "3+1 Shining Henna Dark Brown"),
-            ("Brow Henna Medium", "3+1 Shining Henna Medium Brown"),
-            ("Brow Henna Light", "3+1 Shining Henna Light Brown"),
-            ("Vitamin Home Serum", "5+1 Vitamin Home Serum"),
-            ("Intensive Repairing Care Cream", "5+1 Intensive Repairing Care Cream"),
-            ("Vitamin Hair Elixir", "5+1 Vitamin Hair Elixir"),
-        )
-        positions = {name: 2*i+j for i, pair in enumerate(pairs) for j, name in enumerate(pair)}
-        question.sort(key=lambda p: positions.get(p.get("name"), len(positions)))
+            if name in PACKAGES:
+                product["image_url"] = APP_BASE_URL + url_for("catalog_package", name=name)
+        question.sort(key=lambda p: POSITIONS.get(p.get("name"), len(POSITIONS)))
         if not current_viewer_can_see_prices():
             question = strip_prices(question)
         return jsonify(question), 200
