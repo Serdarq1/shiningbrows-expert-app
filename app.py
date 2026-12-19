@@ -3631,18 +3631,59 @@ def products():
             response = supabase.table("products").insert(record).execute()
             inserted = getattr(response, "data", []) or []
             return jsonify(inserted[0 if inserted else record]), 201
-        response = (
-            supabase.table("products")
-            .select("id,name,short_description,steps,price,usage")
-            .execute()
-        )
+        try:
+            response = (
+                supabase.table("products")
+                .select("id,name,short_description,steps,price,usage,image_urls")
+                .execute()
+            )
+        except Exception:
+            response = (
+                supabase.table("products")
+                .select("id,name,short_description,steps,price,usage")
+                .execute()
+            )
         question = getattr(response, "data", []) or []
+        static_img_dir = os.path.join(app.root_path, "static", "img", "product-images")
+        static_files = sorted(os.listdir(static_img_dir)) if os.path.isdir(static_img_dir) else []
         for product in question:
             name = product.get("name") or ""
             product["category"] = ("3+1 Paketler" if name.startswith("3+1 ") else
                                    "5+1 Paketler" if name.startswith("5+1 ") else "Tekli Ürünler")
             if name in PACKAGES:
                 product["image_url"] = APP_BASE_URL + url_for("static", filename=f"img/product-images/{name}.webp", v=2)
+            # Build ordered, deduplicated image_urls from primary image + DB image_urls + numbered static files (e.g. "<name> 2.webp")
+            gallery: List[str] = []
+            primary = product.get("image_url") or (
+                APP_BASE_URL + url_for("static", filename=f"img/product-images/{name}.webp") if name else ""
+            )
+            if primary:
+                gallery.append(primary)
+            raw_extra = product.get("image_urls")
+            if isinstance(raw_extra, list):
+                for entry in raw_extra:
+                    if isinstance(entry, str) and entry.strip():
+                        resolved = entry.strip()
+                        if not resolved.startswith(("http://", "https://")):
+                            resolved = build_image_url(resolved) or resolved
+                        if resolved and resolved not in gallery:
+                            gallery.append(resolved)
+            if name and static_files:
+                prefix_lower = name.lower()
+                for fname in static_files:
+                    stem, ext = os.path.splitext(fname)
+                    if ext.lower() not in {".webp", ".jpg", ".jpeg", ".png"}:
+                        continue
+                    stem_lower = stem.lower()
+                    if stem_lower.startswith(prefix_lower) and stem_lower != prefix_lower:
+                        suffix = stem_lower[len(prefix_lower):].strip()
+                        if suffix.startswith(("-", "_")):
+                            suffix = suffix[1:].strip()
+                        if suffix.isdigit():
+                            extra_url = APP_BASE_URL + url_for("static", filename=f"img/product-images/{fname}")
+                            if extra_url not in gallery:
+                                gallery.append(extra_url)
+            product["image_urls"] = gallery
         question.sort(key=lambda p: POSITIONS.get(p.get("name"), len(POSITIONS)))
         if not current_viewer_can_see_prices():
             question = strip_prices(question)
