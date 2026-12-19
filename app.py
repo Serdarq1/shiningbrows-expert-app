@@ -3603,6 +3603,23 @@ def products():
             .execute()
         )
         question = getattr(response, "data", []) or []
+        for product in question:
+            name = product.get("name") or ""
+            product["category"] = ("3+1 Paketler" if name.startswith("3+1 ") else
+                                   "5+1 Paketler" if name.startswith("5+1 ") else "Tekli Ürünler")
+        # Keep each matching pair adjacent in the two-column mobile catalog.
+        pairs = (
+            ("Saç & Kaş Vitamini", "3+1 Shining Vitamin"),
+            ("Hybrid Remover", "3+1 Shining Remover"),
+            ("Brow Henna Dark", "3+1 Shining Henna Dark Brown"),
+            ("Brow Henna Medium", "3+1 Shining Henna Medium Brown"),
+            ("Brow Henna Light", "3+1 Shining Henna Light Brown"),
+            ("Vitamin Home Serum", "5+1 Vitamin Home Serum"),
+            ("Intensive Repairing Care Cream", "5+1 Intensive Repairing Care Cream"),
+            ("Vitamin Hair Elixir", "5+1 Vitamin Hair Elixir"),
+        )
+        positions = {name: 2*i+j for i, pair in enumerate(pairs) for j, name in enumerate(pair)}
+        question.sort(key=lambda p: positions.get(p.get("name"), len(positions)))
         if not current_viewer_can_see_prices():
             question = strip_prices(question)
         return jsonify(question), 200
