@@ -21,7 +21,7 @@ from http.cookiejar import CookieJar
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPSHandler
 from typing import Any, Dict, List, Optional
 
-from catalog_tiles import PACKAGES, POSITIONS, package_tile
+from catalog_tiles import PACKAGES, POSITIONS
 
 import jwt
 from jwt import PyJWKClient
@@ -32,7 +32,6 @@ from flask import (
     redirect,
     render_template,
     request,
-    send_file,
     send_from_directory,
     session,
     url_for,
@@ -3604,7 +3603,7 @@ def education():
 def catalog_package(name):
     if name not in PACKAGES:
         return "", 404
-    return send_file(io.BytesIO(package_tile(name)), mimetype="image/webp", max_age=86400)
+    return send_from_directory(app.static_folder, f"img/product-images/{name}.webp")
 
 
 @app.route("/api/products", methods=["POST", "GET"])
@@ -3643,7 +3642,7 @@ def products():
             product["category"] = ("3+1 Paketler" if name.startswith("3+1 ") else
                                    "5+1 Paketler" if name.startswith("5+1 ") else "Tekli Ürünler")
             if name in PACKAGES:
-                product["image_url"] = APP_BASE_URL + url_for("catalog_package", name=name)
+                product["image_url"] = APP_BASE_URL + url_for("static", filename=f"img/product-images/{name}.webp", v=2)
         question.sort(key=lambda p: POSITIONS.get(p.get("name"), len(POSITIONS)))
         if not current_viewer_can_see_prices():
             question = strip_prices(question)
