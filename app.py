@@ -598,6 +598,31 @@ def convert_image_if_needed(file_bytes: bytes, mimetype: str, extension: str):
         return file_bytes, mimetype, extension or ".jpg"
 
 
+def normalize_avatar_image(file_bytes: bytes, mimetype: str, extension: str):
+    """Auto-orient, resize to <=1024px, and encode avatar images as JPEG."""
+    file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
+    try:
+        from PIL import Image, ImageOps
+
+        try:
+            from pillow_heif import register_heif_opener
+
+            register_heif_opener()
+        except Exception:
+            pass
+
+        img = Image.open(io.BytesIO(file_bytes))
+        img = ImageOps.exif_transpose(img)
+        img.thumbnail((1024, 1024))
+        output = io.BytesIO()
+        img.convert("RGB").save(output, format="JPEG", quality=88, optimize=True)
+        output.seek(0)
+        return output.read(), "image/jpeg", ".jpg"
+    except Exception as exc:
+        print("Avatar normalization failed, using converted bytes:", exc)
+        return file_bytes, mimetype, extension or ".jpg"
+
+
 def fetch_student_by_name(full_name: str) -> Optional[Dict[str, Any]]:
     """
     Find a student by full name (case-insensitive) in the student table.
@@ -3406,7 +3431,7 @@ def update_avatar() -> Any:
     if not file_bytes:
         return jsonify({"error": "Dosya boş görünüyor."}), 400
 
-    file_bytes, mimetype, extension = convert_image_if_needed(file_bytes, mimetype, extension)
+    file_bytes, mimetype, extension = normalize_avatar_image(file_bytes, mimetype, extension)
     storage_key = f"avatars/{student['id']}/{uuid.uuid4().hex}{extension}"
 
     try:
