@@ -743,6 +743,63 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             },
         )
 
+    @app.route("/api/admin/push/audiences", methods=["GET", "POST"])
+    def admin_push_audiences():
+        admin_user = require_admin()
+        db = get_db()
+        if request.method == "GET":
+            try:
+                rows = (
+                    db.table("push_audiences")
+                    .select("id,name,student_ids,created_at")
+                    .order("created_at", desc=True)
+                    .execute()
+                    .data
+                    or []
+                )
+            except Exception:
+                rows = []
+            return jsonify(audiences=rows)
+
+        data = body()
+        name = (data.get("name") or "").strip() if isinstance(data.get("name"), str) else ""
+        raw_ids = data.get("student_ids")
+        if not 2 <= len(name) <= 60:
+            return jsonify(error="Kitle adı 2-60 karakter olmalıdır."), 400
+        if not isinstance(raw_ids, list):
+            return jsonify(error="En az bir uzman seçmelisiniz."), 400
+        clean_ids = []
+        seen_ids = set()
+        for item in raw_ids:
+            sid = str(item).strip()
+            if sid and sid not in seen_ids:
+                seen_ids.add(sid)
+                clean_ids.append(sid)
+        if not clean_ids:
+            return jsonify(error="En az bir uzman seçmelisiniz."), 400
+        row = {
+            "name": name,
+            "student_ids": clean_ids,
+            "created_by": admin_user.get("id") if isinstance(admin_user, dict) else None,
+        }
+        try:
+            created = db.table("push_audiences").insert(row).execute().data[0]
+        except Exception as exc:
+            app.logger.warning("Push audience save failed: %s", exc)
+            return jsonify(error="Kitle kaydedilemedi."), 503
+        return jsonify(created), 201
+
+    @app.delete("/api/admin/push/audiences/<int:audience_id>")
+    def admin_push_audience_delete(audience_id):
+        require_admin()
+        db = get_db()
+        try:
+            db.table("push_audiences").delete().eq("id", audience_id).execute()
+        except Exception as exc:
+            app.logger.warning("Push audience delete failed: %s", exc)
+            return jsonify(error="Kitle silinemedi."), 503
+        return jsonify(ok=True)
+
     @app.post("/api/admin/push")
     def admin_send_push():
         require_admin()

@@ -477,3 +477,32 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(r.json["status"], "shipped")
         orders_tbl.update.assert_called_once_with({"status": "shipped"})
         orders_tbl.update.return_value.eq.assert_called_once_with("id", order_uuid)
+
+    def test_admin_push_audiences_crud(self):
+        self.login()
+        self.assertEqual(self.client.get("/api/admin/push/audiences").status_code, 403)
+
+        self.user["role"] = "admin"
+        aud_tbl = MagicMock()
+        saved_row = {"id": 7, "name": "İstanbul VIP", "student_ids": ["1", "2"], "created_at": "2026-12-21T06:00:00Z"}
+        aud_tbl.insert.return_value.execute.return_value.data = [saved_row]
+        aud_tbl.select.return_value.order.return_value.execute.return_value.data = [saved_row]
+        self.db.table.return_value = aud_tbl
+
+        bad = self.client.post("/api/admin/push/audiences", json={"name": "A", "student_ids": []})
+        self.assertEqual(bad.status_code, 400)
+
+        created = self.client.post(
+            "/api/admin/push/audiences",
+            json={"name": "İstanbul VIP", "student_ids": [1, "2", 1]},
+        )
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json["name"], "İstanbul VIP")
+
+        listed = self.client.get("/api/admin/push/audiences")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(len(listed.json["audiences"]), 1)
+
+        deleted = self.client.delete("/api/admin/push/audiences/7")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertTrue(deleted.json["ok"])
