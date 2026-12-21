@@ -403,3 +403,77 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(r.json, {"sent": 1, "failed": 1, "total_recipients": 2})
         # Stale token should have been cleared
         table.update.assert_called_with({"push": False, "push_token": None})
+
+    @patch.object(pay.httpx, "post")
+    def test_admin_push_targeting_by_ids_and_filters(self, post):
+        self.login()
+        self.user["role"] = "admin"
+        students_tbl = MagicMock()
+        choices_tbl = MagicMock()
+        students_rows = [
+            {"id": 1, "name": "Ayşe", "city": "İstanbul", "country": "TR", "expert_status": "Master", "role": "student"},
+            {"id": 2, "name": "Elif", "city": "Ankara", "country": "TR", "expert_status": "Shining Expert", "role": "student"},
+            {"id": 3, "name": "Lena", "city": "Berlin", "country": "DE", "expert_status": "Master", "role": "student"},
+        ]
+        choice_rows = [
+            {"student_id": 1, "push": True, "push_token": "ExponentPushToken[tokenOne111111]"},
+            {"student_id": 2, "push": True, "push_token": "ExponentPushToken[tokenTwo222222]"},
+            {"student_id": 3, "push": True, "push_token": "ExponentPushToken[tokenThree3333]"},
+        ]
+        students_tbl.select.return_value.order.return_value.execute.return_value.data = students_rows
+        students_tbl.select.return_value.execute.return_value.data = students_rows
+        choices_tbl.select.return_value.eq.return_value.execute.return_value.data = choice_rows
+        self.db.table.side_effect = lambda name: students_tbl if name == "shining_brows_student_database" else choices_tbl
+
+        rec = self.client.get("/api/admin/push/recipients")
+        self.assertEqual(rec.status_code, 200)
+        self.assertEqual(rec.json["summary"], {"total_experts": 3, "push_enabled_count": 3})
+        self.assertEqual(rec.json["facets"]["statuses"], ["Master", "Shining Expert"])
+
+        post.return_value = httpx.Response(
+            200,
+            json={"data": [{"status": "ok", "id": "t1"}]},
+            request=httpx.Request("POST", pay.EXPO_PUSH_URL),
+        )
+        # 1) Individual selection
+        r1 = self.client.post(
+            "/api/admin/push",
+            json={"title": "Özel Duyuru", "body": "Sadece Ayşe için", "student_ids": [1]},
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.json["total_recipients"], 1)
+        sent_payload = post.call_args.kwargs["json"]
+        self.assertEqual([m["to"] for m in sent_payload], ["ExponentPushToken[tokenOne111111]"])
+
+        # 2) Segment filter: country=TR & expert_status=Shining Expert
+        r2 = self.client.post(
+            "/api/admin/push",
+            json={
+                "title": "TR Kampanya",
+                "body": "Sadece TR Shining Expert",
+                "filters": {"country": "TR", "expert_status": "Shining Expert"},
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json["total_recipients"], 1)
+        sent_payload_2 = post.call_args.kwargs["json"]
+        self.assertEqual([m["to"] for m in sent_payload_2], ["ExponentPushToken[tokenTwo222222]"])
+
+    def test_order_status_update_accepts_uuid_order_id(self):
+        import app as srv
+
+        order_uuid = "51808565-e25e-4c0d-b2c4-478448a8351c"
+        orders_tbl = MagicMock()
+        orders_tbl.update.return_value.eq.return_value.execute.return_value.data = [
+            {"id": order_uuid, "status": "shipped"}
+        ]
+        client = srv.app.test_client()
+        with (
+            patch.object(srv, "get_current_student", return_value={"id": 1, "role": "admin"}),
+            patch.object(srv, "supabase", MagicMock(table=MagicMock(return_value=orders_tbl))),
+        ):
+            r = client.post(f"/api/orders/{order_uuid}/status", json={"status": "shipped"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["status"], "shipped")
+        orders_tbl.update.assert_called_once_with({"status": "shipped"})
+        orders_tbl.update.return_value.eq.assert_called_once_with("id", order_uuid)

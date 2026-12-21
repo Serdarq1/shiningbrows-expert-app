@@ -665,6 +665,84 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             abort(404)
         return jsonify(res[0])
 
+    @app.get("/api/admin/push/recipients")
+    def admin_push_recipients():
+        require_admin()
+        db = get_db()
+        try:
+            students = (
+                db.table("shining_brows_student_database")
+                .select("id,name,email,city,country,expert_status,role,avatar_url")
+                .order("name", desc=False)
+                .execute()
+                .data
+                or []
+            )
+        except Exception:
+            students = (
+                db.table("shining_brows_student_database")
+                .select("id,name,email,city,expert_status,role,avatar_url")
+                .order("name", desc=False)
+                .execute()
+                .data
+                or []
+            )
+        choices = (
+            db.table("expert_campaign_choices")
+            .select("student_id,push,push_token")
+            .eq("push", True)
+            .execute()
+            .data
+            or []
+        )
+        push_enabled_ids = {
+            str(r.get("student_id"))
+            for r in choices
+            if isinstance(r.get("push_token"), str) and EXPO_TOKEN_RE.fullmatch(r.get("push_token"))
+        }
+
+        recipients = []
+        statuses = set()
+        cities = set()
+        countries = set()
+        for s in students:
+            sid = s.get("id")
+            if sid is None:
+                continue
+            status = str(s.get("expert_status") or "").strip()
+            city = str(s.get("city") or "").strip()
+            country = str(s.get("country") or "").strip().upper()
+            if status:
+                statuses.add(status)
+            if city:
+                cities.add(city)
+            if country:
+                countries.add(country)
+            recipients.append(
+                {
+                    "id": sid,
+                    "name": str(s.get("name") or s.get("email") or f"Uzman #{sid}").strip(),
+                    "city": city,
+                    "country": country,
+                    "expert_status": status,
+                    "role": str(s.get("role") or "student").strip(),
+                    "push_enabled": str(sid) in push_enabled_ids,
+                }
+            )
+        push_count = sum(1 for r in recipients if r["push_enabled"])
+        return jsonify(
+            recipients=recipients,
+            facets={
+                "statuses": sorted(statuses),
+                "cities": sorted(cities),
+                "countries": sorted(countries),
+            },
+            summary={
+                "total_experts": len(recipients),
+                "push_enabled_count": push_count,
+            },
+        )
+
     @app.post("/api/admin/push")
     def admin_send_push():
         require_admin()
@@ -676,9 +754,59 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             return jsonify(error="Başlık (2-80) ve mesaj (2-240 karakter) zorunludur."), 400
         db = get_db()
         rows = db.table("expert_campaign_choices").select("student_id,push_token").eq("push", True).execute().data or []
+
+        raw_student_ids = data.get("student_ids")
+        filters = data.get("filters") if isinstance(data.get("filters"), dict) else None
+        allowed_ids = None
+
+        if isinstance(raw_student_ids, list):
+            allowed_ids = {str(x).strip() for x in raw_student_ids if str(x).strip()}
+        elif filters:
+            country_filter = str(filters.get("country") or "").strip().upper()
+            city_filter = str(filters.get("city") or "").strip().lower()
+            status_filter = str(filters.get("expert_status") or "").strip().lower()
+            if country_filter or city_filter or status_filter:
+                try:
+                    students = (
+                        db.table("shining_brows_student_database")
+                        .select("id,city,country,expert_status")
+                        .execute()
+                        .data
+                        or []
+                    )
+                except Exception:
+                    students = (
+                        db.table("shining_brows_student_database")
+                        .select("id,city,expert_status")
+                        .execute()
+                        .data
+                        or []
+                    )
+                allowed_ids = set()
+                for s in students:
+                    sid = s.get("id")
+                    if sid is None:
+                        continue
+                    s_country = str(s.get("country") or "").strip().upper()
+                    s_city = str(s.get("city") or "").strip().lower()
+                    s_status = str(s.get("expert_status") or "").strip().lower()
+                    if country_filter == "TR" and s_country != "TR":
+                        continue
+                    if country_filter == "INTL" and s_country == "TR":
+                        continue
+                    if country_filter not in ("", "TR", "INTL") and s_country != country_filter:
+                        continue
+                    if city_filter and s_city != city_filter:
+                        continue
+                    if status_filter and s_status != status_filter:
+                        continue
+                    allowed_ids.add(str(sid))
+
         tokens = []
         seen = set()
         for r in rows:
+            if allowed_ids is not None and str(r.get("student_id")) not in allowed_ids:
+                continue
             tok = r.get("push_token")
             if isinstance(tok, str) and EXPO_TOKEN_RE.fullmatch(tok) and tok not in seen:
                 seen.add(tok)

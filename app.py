@@ -1106,8 +1106,8 @@ ORDER_STATUS_MAP = {
 }
 
 
-@app.route("/api/orders/<int:order_id>/status", methods=["POST"])
-def api_order_update_status(order_id: int) -> Any:
+@app.route("/api/orders/<order_id>/status", methods=["POST"])
+def api_order_update_status(order_id: str) -> Any:
     student = get_current_student()
     if not student:
         return jsonify({"error": "Oturum bulunamadı"}), 401
@@ -1115,6 +1115,9 @@ def api_order_update_status(order_id: int) -> Any:
         return jsonify({"error": "Yetkisiz işlem"}), 403
     if not supabase:
         return jsonify({"error": "Supabase yapılandırması eksik."}), 500
+    clean_order_id = str(order_id or "").strip()
+    if not clean_order_id:
+        return jsonify({"error": "Geçersiz sipariş numarası."}), 400
     payload = request.get_json() or {}
     raw = str(payload.get("status") or "").strip().lower()
     normalized = ORDER_STATUS_MAP.get(raw)
@@ -1124,7 +1127,7 @@ def api_order_update_status(order_id: int) -> Any:
         response = (
             supabase.table("orders")
             .update({"status": normalized})
-            .eq("id", order_id)
+            .eq("id", clean_order_id)
             .execute()
         )
         updated = getattr(response, "data", []) or []
