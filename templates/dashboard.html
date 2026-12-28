@@ -418,7 +418,7 @@
     </aside>
     <div id="order-confirm-overlay" class="fixed inset-0 bg-black/30 opacity-0 pointer-events-none transition-opacity duration-200 z-30"></div>
     <div id="order-confirm-panel" class="fixed inset-0 flex items-center justify-center opacity-0 pointer-events-none transition-opacity duration-200 z-40">
-      <div class="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-gray-100 p-5 space-y-4">
+      <div class="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-gray-100 p-5 space-y-4" style="max-height:90vh;overflow:auto">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold">Sipariş Onayı</h3>
           <button id="order-confirm-close" type="button" class="h-9 w-9 rounded-full border border-gray-200 bg-white text-zinc-700 hover:border-gray-300 flex items-center justify-center leading-none" aria-label="Kapat">
@@ -426,6 +426,26 @@
           </button>
         </div>
         <p id="order-confirm-text" class="text-sm text-zinc-700"></p>
+        <form id="order-billing" autocomplete="off" class="text-sm space-y-2" onsubmit="return false">
+          <label class="flex items-center gap-2 font-semibold">
+            <input type="checkbox" id="order-taxpayer"> Vergi mükellefiyim
+          </label>
+          <fieldset disabled hidden id="order-billing-fields" class="space-y-2">
+            <p class="text-xs text-zinc-600">Bilgiler siparişle kaydedilir ve fatura için yöneticilere e-posta ve SMS ile iletilir.</p>
+            {% for key, label, minimum, maximum in [
+              ('title', 'Ticaret ünvanı veya ad soyad', 2, 150),
+              ('tax_number', 'Vergi numarası (10 hane) veya TCKN (11 hane)', 10, 11),
+              ('tax_office', 'Vergi dairesi', 2, 80), ('email', 'Fatura e-postası', 5, 150),
+              ('city', 'İl', 2, 60), ('district', 'İlçe', 2, 60), ('address', 'Fatura adresi', 10, 300)] %}
+              <label class="block text-xs text-zinc-700">{{ label }}
+                <input required name="{{ key }}" minlength="{{ minimum }}" maxlength="{{ maximum }}"
+                  type="{{ 'email' if key == 'email' else 'text' }}"
+                  {% if key == 'tax_number' %}inputmode="numeric" pattern="[0-9]{10}|[1-9][0-9]{10}"{% endif %}
+                  class="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm">
+              </label>
+            {% endfor %}
+          </fieldset>
+        </form>
         <div class="flex gap-3">
           <button id="order-confirm-no" type="button" class="flex-1 py-2 rounded-lg border border-gray-200 text-sm font-semibold text-zinc-600">Hayır</button>
           <button id="order-confirm-yes" type="button" class="flex-1 py-2 rounded-lg bg-zinc-900 text-white text-sm font-semibold">Evet</button>

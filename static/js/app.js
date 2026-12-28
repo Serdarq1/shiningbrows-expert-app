@@ -1048,8 +1048,18 @@ function setupOrderActions() {
     }
   }
 
+  const billingForm = document.getElementById("order-billing");
+  const taxpayer = document.getElementById("order-taxpayer");
+  const billingFields = document.getElementById("order-billing-fields");
+  function toggleBilling() {
+    billingFields.hidden = billingFields.disabled = !taxpayer.checked;
+  }
+  taxpayer?.addEventListener("change", toggleBilling);
+
   async function submitOrder() {
     if (confirmBusy) return;
+    if (taxpayer?.checked && !billingForm.reportValidity()) return;
+    const billing = taxpayer?.checked ? Object.fromEntries(new FormData(billingForm)) : undefined;
     confirmBusy = true;
     placeOrderBtn.disabled = true;
     try {
@@ -1059,8 +1069,10 @@ function setupOrderActions() {
       await fetchJSON("/api/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ order, items: payloadItems, total_qty: totalQty }),
+        body: JSON.stringify({ order, items: payloadItems, total_qty: totalQty, billing }),
       });
+      billingForm?.reset();
+      if (taxpayer) toggleBilling();
       showToast("Siparişiniz alındı.", { type: "success" });
       Object.keys(orderCart).forEach((key) => delete orderCart[key]);
       saveCart();
@@ -2941,6 +2953,14 @@ async function loadOrderHistory(page = 1) {
           <p class="text-zinc-700">${escapeHTML(item.order_text || "-")}</p>
           <div class="text-xs text-zinc-500">${window.SBLocale?.language === "en" ? "Total quantity:" : "Toplam adet:"} ${escapeHTML(item.total_qty ?? "-")}</div>
         `;
+        if (isAdminView && item.billing) {
+          const b = item.billing;
+          const details = document.createElement("div");
+          details.className = "text-xs text-zinc-700 whitespace-pre-line";
+          details.textContent = ["Fatura bilgileri", b.title, "Vergi dairesi: " + b.tax_office,
+            "VKN / TCKN: " + b.tax_number, b.address + ", " + b.district + " / " + b.city, b.email].join("\n");
+          row.appendChild(details);
+        }
         list.appendChild(row);
       });
     }

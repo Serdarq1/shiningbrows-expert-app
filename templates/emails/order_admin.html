@@ -52,6 +52,12 @@
                   <td style="padding:0 8px 6px 0; font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#0f172a; font-weight:bold;">Telefon:</td>
                   <td style="padding:0 0 6px 0; font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#5b6472;">{{ customer_phone }}{% if paid_delivery %}<br>iyzico · Ödendi · Ücretsiz kargo<br>{{ paid_delivery.address }} / {{ paid_delivery.city }}{% endif %}</td>
                 </tr>
+                {% for label, value in invoice %}
+                <tr>
+                  <td style="padding:6px 8px 6px 0;vertical-align:top;font:bold 14px Arial;color:#0f172a">{{ label }}</td>
+                  <td style="padding:6px 0;font:14px Arial;color:#5b6472;overflow-wrap:anywhere">{{ value }}</td>
+                </tr>
+                {% endfor %}
               </table>
             </td>
           </tr>

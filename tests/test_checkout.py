@@ -36,6 +36,36 @@ class CheckoutTests(unittest.TestCase):
         with self.client.session_transaction() as s:
             s["student_id"] = 9
 
+    @patch.object(pay, "provider")
+    def test_invoice_checkout(self, provider):
+        self.login()
+        table = self.db.table.return_value
+        invoice = dict(title="Example Ltd", tax_number="0123456789", tax_office="Konak",
+                       email="bill@example.org", city="İzmir", district="Konak", address="Invoice street 12")
+        delivery = dict(name="Demo Person", phone="0532 111 22 33", city="Ankara", address="Shipping street 8")
+        provider.return_value = {"token": "xyz", "paymentPageUrl": "https://cpp.iyzipay.com/test"}
+        for mode in ("live", "sandbox"):
+            with patch.object(pay, "config", return_value=(mode, "demo", "secret")):
+                attempt = self.client.post("/api/checkout/quote", json={"items": self.items}).json["attempt"]
+                table.update.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+                    dict(self.payment, mode=mode, delivery=dict(delivery, billing=invoice),
+                         page_url="https://cpp.iyzipay.com/test")]
+                req = dict(delivery, items=self.items, cents=250100, attempt=attempt, identity="12345678901")
+                result = self.client.post("/api/checkout/start", json=dict(req, billing=invoice))
+                self.assertEqual(result.status_code, 200)
+                self.assertNotIn("billing", result.json["delivery"])
+                payload = provider.call_args.args[2]
+                record = table.insert.call_args.args[0]
+                self.assertNotIn(req["identity"], str(record))
+                self.assertNotIn(invoice["tax_number"], str(payload))
+                if mode == "live":
+                    self.assertEqual(payload["billingAddress"]["city"], "İzmir")
+                    self.assertEqual(payload["shippingAddress"]["city"], "Ankara")
+                    self.assertEqual(record["delivery"]["billing"], invoice)
+                else:
+                    self.assertNotIn("billing", record["delivery"])
+                    self.assertNotIn("Invoice street", str(payload))
+
     def test_private(self):
         self.assertEqual(self.client.get("/api/checkout").status_code, 401)
         self.assertEqual(self.client.get("/api/checkout/preferences").status_code, 401)

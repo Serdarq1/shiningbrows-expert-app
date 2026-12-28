@@ -15,7 +15,9 @@
 
 ## Before accepting money
 
-The default mode is off. Only accounts with price access use checkout. Orders ship within Türkiye. The delivery address doubles as billing address. Live checkout requires the account email and buyer identity number. Keep request bodies and payment URLs out of logs. Confirm billing and privacy requirements, production product prices, proxy IP handling, receipt delivery, stock and fulfillment with the merchant.
+Apply 20261228090000_order_billing.sql before deploying the backend. Release the native client after the backend. Set ADMIN_ORDER_PHONE explicitly in international format for invoice SMS, along with TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_SMS_NUMBER. Verify ADMIN_ORDER_EMAIL and the SMS recipient before enabling real traffic. The dedicated SMS contains the full invoice identity, including any TCKN supplied for invoicing. Web orders also retain their existing order summary SMS. Keep both inboxes private. Invoice collection does not issue a fiscal invoice.
+
+The default mode is off. Only accounts with price access use checkout. Orders ship within Türkiye. The delivery address is the default billing address. Business checkout supplies a separate invoice address. Live checkout requires the account email and buyer identity number. Keep request bodies and payment URLs out of logs. Confirm billing and privacy requirements, production product prices, proxy IP handling, receipt delivery, stock and fulfillment with the merchant.
 
 Reconcile all pending and review records with iyzico before switching environments. A timeout or invalid signature leaves a payment unresolved. Use the in-app status check and compare the basket UUID with merchant records. Manually resolve abandoned forms only after confirming expiry and no charge. Set up monitoring and reconciliation for missed callbacks, refunds and delayed reviews before rollout.
 

@@ -1,4 +1,5 @@
 import anniversary
+from billing import invoice_lines, parse_billing
 import base64
 import io
 import mimetypes
@@ -46,6 +47,7 @@ from twilio.base.exceptions import TwilioRestException
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VideoGrant
 from twilio.request_validator import RequestValidator
+from twilio.http.http_client import TwilioHttpClient
 
 
 try:
@@ -1022,6 +1024,27 @@ def price_order_items(items: List[Dict[str, Any]]) -> tuple:
     return priced, subtotal
 
 
+def notify_invoice_sms(number, invoice, paid):
+    # No fallback recipient for sensitive invoice details.
+    phone = os.getenv("ADMIN_ORDER_PHONE", "").strip()
+    sid = os.getenv("TWILIO_ACCOUNT_SID")
+    token = os.getenv("TWILIO_AUTH_TOKEN")
+    sender = os.getenv("TWILIO_SMS_NUMBER")
+    if not (TwilioClient and sid and token and sender and re.fullmatch(r"\+[1-9][0-9]{7,14}", phone)):
+        app.logger.warning("Invoice SMS unavailable. Check ADMIN_ORDER_PHONE and Twilio configuration.")
+        return False
+    try:
+        status = "Ödendi" if paid else "Ödeme bekleniyor"
+        lines = [f"Shining Brows · {number} · {status}"]
+        lines.extend(f"{label}: {value}" for label, value in invoice_lines(invoice))
+        TwilioClient(sid, token, http_client=TwilioHttpClient(timeout=5)).messages.create(
+            from_=sender, to=phone, body="\n".join(lines))
+        return True
+    except Exception:
+        app.logger.warning("Admin invoice SMS failed for %s", number)
+        return False
+
+
 def send_order_emails(
     order_id: Any,
     student: Dict[str, Any],
@@ -1071,8 +1094,11 @@ def send_order_emails(
         print("Customer order email failed:", exc)
         result["customer"] = {"ok": False, "error": str(exc)}
 
+    invoice = student.get("order_billing")
+    if invoice:
+        result["invoice_sms"] = notify_invoice_sms(context["order_id"], invoice, bool(student.get("paid_delivery")))
     try:
-        html = render_template("emails/order_admin.html", **context)
+        html = render_template("emails/order_admin.html", invoice=invoice_lines(invoice) if invoice else [], **context)
         result["admin"] = send_resend_email(
             ADMIN_ORDER_EMAIL,
             f"Yeni sipariş #{context['order_id']} - {context['customer_name']}",
@@ -1165,7 +1191,7 @@ def api_orders() -> Any:
         try:
             query = (
                 supabase.table("orders")
-                .select("id,student_id,phone,order_text,total_qty,status,created_at")
+                .select("id,student_id,phone,order_text,total_qty,status,created_at" + (",billing" if student.get("role") == "admin" else ""))
                 .order("created_at", desc=True)
                 .range(start, end)
             )
@@ -1184,7 +1210,11 @@ def api_orders() -> Any:
                     for item in items:
                         payment = paid.get(str(item["id"]))
                         if payment and (student.get("role") == "admin" or payment["student_id"] == student["id"]):
-                            item.update(delivery=payment["delivery"], paid_amount=payment["amount"])
+                            shipping = dict(payment["delivery"])
+                            invoice = shipping.pop("billing", None)
+                            item.update(delivery=shipping, paid_amount=payment["amount"])
+                            if student.get("role") == "admin" and invoice:
+                                item["billing"] = invoice
                 except Exception:
                     app.logger.warning("Payment details unavailable for order history")
             if is_admin and items:
@@ -1211,7 +1241,7 @@ def api_orders() -> Any:
             has_more = len(items) == page_size
             return jsonify(
                 {"items": items, "page": page, "page_size": page_size, "has_more": has_more, "admin": is_admin}
-            ), 200
+            ), 200, {"Cache-Control": "private, no-store"}
         except Exception as exc:
             print("Order history fetch failed:", exc)
             return jsonify({"error": "Siparişler yüklenemedi."}), 500
@@ -1222,6 +1252,7 @@ def api_orders() -> Any:
     if not phone:
         return jsonify({"error": "missing_phone"}), 400
     payload = request.get_json() or {}
+    invoice = parse_billing(payload.get("billing"))
     order = (payload.get("order") or "").strip()
     items = payload.get("items") or []
     total_qty = payload.get("total_qty")
@@ -1269,6 +1300,8 @@ def api_orders() -> Any:
             "notes": None,
             "total_qty": total_qty,
         }
+        if invoice:
+            order_record["billing"] = invoice
         inserted = getattr(supabase.table("orders").insert(order_record).execute(), "data", []) or []
         order_id = inserted[0].get("id") if inserted else None
         order_number = format_order_number(order_id)
@@ -1277,7 +1310,7 @@ def api_orders() -> Any:
         return jsonify({"error": "Sipariş kaydedilemedi."}), 500
 
     # order is saved; everything below is best-effort notification
-    email_status = send_order_emails(order_id, student, items, subtotal, total_qty)
+    email_status = send_order_emails(order_id, dict(student, order_billing=invoice), items, subtotal, total_qty)
 
     if TwilioClient is None or not account_sid or not auth_token or not from_sms:
         print("Order SMS skipped: Twilio not configured")

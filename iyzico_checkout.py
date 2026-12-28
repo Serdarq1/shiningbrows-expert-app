@@ -1,5 +1,6 @@
 """Hosted checkout. Only server-verified, approved payments can create orders."""
 import anniversary
+from billing import parse_billing
 import base64
 import hashlib
 import hmac
@@ -322,7 +323,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
     def present(row):
         state = row["state"]
         return dict(id=row["id"], state=state, mode=row["mode"], amount=row["amount"],
-                    items=row["items"], delivery=row["delivery"], url=row["page_url"] if state == "pending" else None,
+                    items=row["items"], delivery={k: v for k, v in row["delivery"].items() if k != "billing"}, url=row["page_url"] if state == "pending" else None,
                     reference=(order_number(row["order_id"]) if row["mode"] == "live"
                                else row["order_id"]) if state == "paid" else None)
 
@@ -414,6 +415,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             abort(403)
         data = body()
         address = delivery(data)
+        billing = parse_billing(data.get("billing"))
         raw_lines, subtotal_cents = quote(db, data.get("items"))
         promo_code, discount_cents, promo_error = best_offer(db, user, subtotal_cents, data.get("promo_code"))
         if promo_error:
@@ -428,6 +430,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         # Keep genuine contact information out of sandbox requests.
         sandbox = cfg[0] == "sandbox"
         if sandbox:
+            billing = None
             address = dict(name="Demo Tester", city="Istanbul", address="Test Mahallesi No 1",
                            phone="+905350000000")
         email = "test@example.com" if sandbox else (user.get("email") or "").strip()
@@ -444,6 +447,12 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         name, surname = address["name"].rsplit(None, 1)
         shipping = {"address": address["address"], "city": address["city"], "country": "Turkey",
                     "contactName": address["name"]}
+        invoice_address = shipping
+        if billing:
+            invoice_address = {"address": billing["address"] + ", " + billing["district"],
+                               "city": billing["city"], "country": "Turkey", "contactName": billing["title"]}
+            # Immutable payment snapshot. Never mix this with the saved delivery profile.
+            address = dict(address, billing=billing)
         callback = os.getenv("IYZICO_CALLBACK_BASE", "https://experts.shiningbrowsacademy.com").rstrip("/")
         if not callback.startswith("https://"):
             abort(503)
@@ -451,7 +460,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             "locale": "tr", "conversationId": ref, "basketId": ref, "currency": "TRY",
             "price": total, "paidPrice": total, "paymentGroup": "PRODUCT", "enabledInstallments": [1],
             "callbackUrl": callback + "/api/checkout/callback/" + ref,
-            "shippingAddress": shipping, "billingAddress": shipping,
+            "shippingAddress": shipping, "billingAddress": invoice_address,
             "buyer": {"id": "sandbox" if sandbox else str(user["id"]), "name": name, "surname": surname, "email": email,
                       "identityNumber": identity, "registrationAddress": address["address"],
                       "city": address["city"], "country": "Turkey", "gsmNumber": address["phone"],
@@ -535,7 +544,9 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                 if ref and cfg[0] == "live":
                     try:
                         user = find("shining_brows_student_database", id=row["student_id"])
-                        user.update(row["delivery"], paid_delivery=row["delivery"])
+                        shipping = dict(row["delivery"])
+                        billing = shipping.pop("billing", None)
+                        user = dict(user, **shipping, paid_delivery=shipping, order_billing=billing)
                         notify(ref, user, row["items"], float(row["amount"]), sum(x["qty"] for x in row["items"]))
                     except Exception:
                         app.logger.warning("Paid order receipt unavailable")
