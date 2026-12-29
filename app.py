@@ -1132,6 +1132,58 @@ ORDER_STATUS_MAP = {
 }
 
 
+def _shipment_delivery(channel, student_id, number, order_id):
+    """Return provider acceptance, not a claim of delivery to the device."""
+    if channel == "email":
+        rows = (supabase.table("shining_brows_student_database").select("name,email")
+                .eq("id", student_id).limit(1).execute().data or [])
+        email = (rows[0].get("email") or "").strip() if rows else ""
+        if not email:
+            return "skipped"
+        html = render_template("emails/order_shipped.html", number=number,
+                               name=rows[0].get("name"), logo_url=f"{APP_BASE_URL}/static/img/sb-logo.png")
+        result = send_resend_email(email, f"Siparişiniz kargoya verildi! · {number}", html)
+        return "accepted" if result.get("ok") else "unconfirmed"
+
+    from iyzico_checkout import EXPO_TOKEN_RE, send_expo_push
+    rows = (supabase.table("expert_campaign_choices").select("push_token")
+            .eq("student_id", student_id).eq("push", True).limit(1).execute().data or [])
+    token = rows[0].get("push_token") if rows else None
+    if not isinstance(token, str) or not EXPO_TOKEN_RE.fullmatch(token):
+        return "skipped"
+    sent, _, _ = send_expo_push([token], "Siparişin kargoya verildi!",
+                                f"{number} numaralı siparişini kargo firmasına teslim ettik.",
+                                {"type": "order_shipped", "orderId": str(order_id)})
+    return "accepted" if sent == 1 else "unconfirmed"
+
+
+def notify_shipment(order):
+    student_id = order.get("student_id")
+    if student_id is None:
+        return
+    order_id = str(order["id"])
+    for channel in ("email", "push"):
+        try:
+            def change_state(values, expected):
+                return (supabase.table("expert_shipment_notifications").update(values)
+                        .eq("order_id", order_id).eq("channel", channel)
+                        .eq("student_id", student_id).eq("state", expected).execute().data)
+
+            # PostgreSQL serializes competing claims. Never replay a claim after
+            # a timeout: the provider may have received it even if we lost the reply.
+            if not change_state({"state": "claimed", "claimed_at": datetime.now(UTC).isoformat()}, "pending"):
+                continue
+            outcome = "unconfirmed"
+            try:
+                outcome = _shipment_delivery(channel, student_id, order["order_number"], order_id)
+            finally:
+                change_state({"state": outcome}, "claimed")
+            if outcome != "accepted":
+                app.logger.warning("Shipment %s %s for order %s", channel, outcome, order_id)
+        except Exception as exc:
+            app.logger.error("Shipment %s error for order %s (%s)", channel, order_id, type(exc).__name__)
+
+
 @app.route("/api/orders/<order_id>/status", methods=["POST"])
 def api_order_update_status(order_id: str) -> Any:
     student = get_current_student()
@@ -1161,6 +1213,8 @@ def api_order_update_status(order_id: str) -> Any:
             return jsonify({"error": "Sipariş bulunamadı."}), 404
         row = dict(updated[0])
         row["order_number"] = format_order_number(row.get("id"))
+        if normalized == "shipped":
+            notify_shipment(row)
         return jsonify(row), 200
     except Exception as exc:
         print("Order status update failed:", exc)

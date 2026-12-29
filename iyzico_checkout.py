@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from urllib.parse import urlparse
@@ -290,6 +291,66 @@ def send_expo_push(tokens, title, body_text, extra_data=None):
     return sent, failed, invalid_tokens
 
 
+def whatsapp_config():
+    sid, token, sender, template = (os.getenv(k, "").strip() for k in (
+        "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WHATSAPP_NUMBER", "TWILIO_WHATSAPP_TEMPLATE_SID"))
+    if not (sid and token and sender and template):
+        return None
+    return sid, token, "whatsapp:" + sender.removeprefix("whatsapp:"), template
+
+
+def whatsapp_phone(raw):
+    """E.164 number, or None when it is not safe to message."""
+    n = re.sub(r"[\s().\-–‑]", "", str(raw or ""))
+    if n.startswith("00"):
+        n = "+" + n[2:]
+    if re.fullmatch(r"(?:\+?90|0)?5\d{9}", n):
+        n = "+90" + n[-10:]
+    return n if re.fullmatch(r"\+[1-9]\d{7,14}", n) else None
+
+
+def whatsapp_consents(db, students):
+    """{student id: number}. Same rule as the app's switch: changing the saved phone withdraws consent."""
+    rows = db.table("expert_campaign_choices").select("student_id,phone").eq("whatsapp", True).execute().data or []
+    current = {str(s.get("id")): s.get("phone") for s in students}
+    out = {}
+    for r in rows:
+        sid, phone = str(r.get("student_id")), r.get("phone")
+        number = whatsapp_phone(phone) if phone and phone == current.get(sid) else None
+        if number:
+            out[sid] = number
+    return out
+
+
+def send_whatsapp(cfg, recipients, message):
+    """recipients: [(number, first name)]. Returns (accepted by Twilio, failed). Never retries: that could message twice."""
+    sid, token, sender, template = cfg
+
+    def one(client, number, name):
+        try:
+            res = client.post(
+                f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+                data={"From": sender, "To": "whatsapp:" + number, "ContentSid": template,
+                      "ContentVariables": json.dumps({"1": name, "2": message}, ensure_ascii=False)},
+            )
+            if res.is_success:
+                return True
+            try:
+                code = res.json().get("code")
+            except ValueError:
+                code = None
+            log.warning("WhatsApp send rejected: HTTP %s, Twilio code %s", res.status_code, code)
+        except httpx.HTTPError as exc:
+            log.warning("WhatsApp send failed: %s", type(exc).__name__)
+        return False
+
+    log = current_app.logger
+    # ponytail: sent inside the request; move to a job queue if opted-in experts reach several hundred (30 s gunicorn limit)
+    with httpx.Client(auth=(sid, token), timeout=10) as client, ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda r: one(client, *r), recipients))
+    return sum(results), len(results) - sum(results)
+
+
 def register(app, get_student, get_db, can_price, notify, order_number):
     api = Blueprint("checkout", __name__, url_prefix="/api/checkout")
 
@@ -322,6 +383,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
 
     def present(row):
         state = row["state"]
+        if row.get("released_at") and state == "pending":
+            state = "released"
         return dict(id=row["id"], state=state, mode=row["mode"], amount=row["amount"],
                     items=row["items"], delivery={k: v for k, v in row["delivery"].items() if k != "billing"}, url=row["page_url"] if state == "pending" else None,
                     reference=(order_number(row["order_id"]) if row["mode"] == "live"
@@ -334,7 +397,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         cfg = config()
         mode = cfg[0] if cfg and can_price(user) else "off"
         pending = get_db().table(TABLE).select("*").eq("student_id", user["id"]).eq(
-            "mode", mode).in_("state", ACTIVE + ["paid"]).is_("acknowledged_at", "null").limit(1).execute().data
+            "mode", mode).in_("state", ACTIVE + ["paid"]).is_("acknowledged_at", "null").is_("released_at", "null").limit(1).execute().data
         return jsonify(mode=mode, pending=present(pending[0]) if pending else None,
                        delivery=saved["delivery"] if saved else {
                            "name": user.get("name") or "", "phone": user.get("phone") or "",
@@ -503,7 +566,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             abort(502)
         return jsonify(present(row))
 
-    def reconcile(row):
+    def reconcile(row, *, release=False):
         if row["state"] in ("paid", "failed", "expired"):
             return row
         cfg = config()
@@ -517,7 +580,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                 if result.get("status") == "no_payment":
                     # iyzico confirmed no payment exists for this token (5122/5115).
                     # Tokens expire after ~25-30 min; expire stale ones so the user isn't stuck.
-                    state = "expired" if age > timedelta(minutes=25) else "pending"
+                    state = "expired" if not row.get("released_at") and age > timedelta(minutes=25) else "pending"
                 else:
                     state = payment_state(row, result)
             except (httpx.HTTPError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
@@ -527,6 +590,18 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                 if latest and latest["state"] in ACTIVE:
                     latest["unverified"] = True
                 return latest or {**row, "unverified": True}
+            if release and row["state"] == "pending" and state == "pending":
+                # Never detach an authorization, 3DS flow, or ambiguous result.
+                if (result.get("paymentId") is not None or
+                        result.get("paymentStatus") not in (None, "", "INIT") or
+                        result.get("status") not in ("success", "no_payment") or
+                        result.get("token") != row["token"] or result.get("conversationId") != row["id"]):
+                    abort(409)
+                claimed = (db.table(TABLE).update({"released_at": datetime.now(timezone.utc).isoformat(),
+                                                    "page_url": None})
+                           .eq("id", row["id"]).eq("student_id", row["student_id"])
+                           .eq("state", "pending").is_("released_at", "null").execute().data)
+                return claimed[0] if claimed else find(TABLE, id=row["id"], student_id=row["student_id"])
             if state == "pending" and row["state"] == "review":
                 return row
             if state == "paid":
@@ -580,6 +655,20 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         if updated.get("unverified"):
             abort(503)
         return jsonify(present(updated))
+
+    @api.post("/release/<uuid:ref>")
+    def release_checkout(ref):
+        user = account()
+        row = find(TABLE, id=str(ref), student_id=user["id"])
+        if not row:
+            abort(404)
+        if row["state"] == "pending" and not row.get("released_at"):
+            if not row.get("token"):
+                abort(409)
+            row = reconcile(row, release=True)
+            if not row or row.get("unverified"):
+                abort(503)
+        return jsonify(present(row))
 
     @api.post("/acknowledge/<uuid:ref>")
     def acknowledge(ref):
@@ -683,7 +772,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         try:
             students = (
                 db.table("shining_brows_student_database")
-                .select("id,name,email,city,country,expert_status,role,avatar_url")
+                .select("id,name,email,phone,city,country,expert_status,role,avatar_url")
                 .order("name", desc=False)
                 .execute()
                 .data
@@ -692,7 +781,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         except Exception:
             students = (
                 db.table("shining_brows_student_database")
-                .select("id,name,email,city,expert_status,role,avatar_url")
+                .select("id,name,email,phone,city,expert_status,role,avatar_url")
                 .order("name", desc=False)
                 .execute()
                 .data
@@ -711,6 +800,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             for r in choices
             if isinstance(r.get("push_token"), str) and EXPO_TOKEN_RE.fullmatch(r.get("push_token"))
         }
+
+        whatsapp_ids = whatsapp_consents(db, students)
 
         recipients = []
         statuses = set()
@@ -738,6 +829,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                     "expert_status": status,
                     "role": str(s.get("role") or "student").strip(),
                     "push_enabled": str(sid) in push_enabled_ids,
+                    "whatsapp_enabled": str(sid) in whatsapp_ids,
                 }
             )
         push_count = sum(1 for r in recipients if r["push_enabled"])
@@ -751,6 +843,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             summary={
                 "total_experts": len(recipients),
                 "push_enabled_count": push_count,
+                "whatsapp_enabled_count": sum(1 for r in recipients if r["whatsapp_enabled"]),
+                "whatsapp_ready": whatsapp_config() is not None,
             },
         )
 
@@ -811,18 +905,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             return jsonify(error="Kitle silinemedi."), 503
         return jsonify(ok=True)
 
-    @app.post("/api/admin/push")
-    def admin_send_push():
-        require_admin()
-        data = body()
-        title = (data.get("title") or "").strip() if isinstance(data.get("title"), str) else ""
-        message = (data.get("body") or "").strip() if isinstance(data.get("body"), str) else ""
-        promo_code = normalize_promo(data.get("promo_code")) or None
-        if not 2 <= len(title) <= 80 or not 2 <= len(message) <= 240:
-            return jsonify(error="Başlık (2-80) ve mesaj (2-240 karakter) zorunludur."), 400
-        db = get_db()
-        rows = db.table("expert_campaign_choices").select("student_id,push_token").eq("push", True).execute().data or []
-
+    def targeted_ids(db, data):
+        """Student ids picked by the admin, or None for everyone."""
         raw_student_ids = data.get("student_ids")
         filters = data.get("filters") if isinstance(data.get("filters"), dict) else None
         allowed_ids = None
@@ -869,7 +953,21 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                     if status_filter and s_status != status_filter:
                         continue
                     allowed_ids.add(str(sid))
+        return allowed_ids
 
+    @app.post("/api/admin/push")
+    def admin_send_push():
+        require_admin()
+        data = body()
+        title = (data.get("title") or "").strip() if isinstance(data.get("title"), str) else ""
+        message = (data.get("body") or "").strip() if isinstance(data.get("body"), str) else ""
+        promo_code = normalize_promo(data.get("promo_code")) or None
+        if not 2 <= len(title) <= 80 or not 2 <= len(message) <= 240:
+            return jsonify(error="Başlık (2-80) ve mesaj (2-240 karakter) zorunludur."), 400
+        db = get_db()
+        rows = db.table("expert_campaign_choices").select("student_id,push_token").eq("push", True).execute().data or []
+
+        allowed_ids = targeted_ids(db, data)
         tokens = []
         seen = set()
         for r in rows:
@@ -895,3 +993,32 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             except Exception:
                 pass
         return jsonify(sent=sent, failed=failed, total_recipients=len(tokens))
+
+    @app.post("/api/admin/whatsapp")
+    def admin_send_whatsapp():
+        require_admin()
+        data = body()
+        # Template variables may not contain line breaks.
+        message = " ".join(data["body"].split()) if isinstance(data.get("body"), str) else ""
+        promo_code = normalize_promo(data.get("promo_code")) or None
+        if not 2 <= len(message) <= 240:
+            return jsonify(error="Mesaj 2-240 karakter olmalıdır."), 400
+        if promo_code:
+            if not PROMO_CODE_RE.fullmatch(promo_code):
+                return jsonify(error="Geçersiz promosyon kodu."), 400
+            message += f" Promosyon kodun: {promo_code}"
+        cfg = whatsapp_config()
+        if not cfg:
+            return jsonify(error="WhatsApp gönderimi henüz yapılandırılmadı."), 503
+        db = get_db()
+        students = db.table("shining_brows_student_database").select("id,name,phone").execute().data or []
+        names = {str(s.get("id")): str(s.get("name") or "").split() for s in students}
+        allowed_ids = targeted_ids(db, data)
+        recipients = {}
+        for sid, number in whatsapp_consents(db, students).items():
+            if allowed_ids is None or sid in allowed_ids:
+                recipients.setdefault(number, (names.get(sid) or ["değerli uzmanımız"])[0])
+        sent, failed = send_whatsapp(cfg, list(recipients.items()), message) if recipients else (0, 0)
+        if failed and not sent:
+            return jsonify(error="WhatsApp mesajları gönderilemedi."), 502
+        return jsonify(sent=sent, failed=failed, total_recipients=len(recipients))

@@ -1,4 +1,6 @@
+import json
 import unittest
+from urllib.parse import parse_qs
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 from flask import Flask
@@ -212,6 +214,68 @@ class CheckoutTests(unittest.TestCase):
         r = self.client.post("/api/checkout/status/" + self.ref)
         self.assertEqual(r.status_code, 503)
         table.update.assert_not_called()
+
+    def release_fixture(self):
+        from datetime import datetime, timezone
+        self.login()
+        row = dict(self.payment, order_id=None, created_at=datetime.now(timezone.utc).isoformat())
+        table = self.db.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [row]
+        table.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [row]
+        claim = table.update.return_value.eq.return_value.eq.return_value.eq.return_value.is_.return_value.execute
+        claim.return_value.data = [dict(row, released_at="now", page_url=None)]
+        return row, claim, "/api/checkout/release/" + self.ref
+
+    @patch.object(pay, "provider")
+    def test_edit_verified_unpaid_cart_and_repeat(self, provider):
+        row, claim, path = self.release_fixture()
+        for reply in ({"status": "no_payment"}, {"status": "success", "paymentStatus": "INIT"}):
+            provider.return_value = dict(reply, conversationId=self.ref, token="xyz")
+            result = self.client.post(path)
+            self.assertEqual(result.json["state"], "released")
+            self.assertIsNone(result.json["url"])
+            self.assertEqual(result.json["items"], row["items"])
+        row["released_at"] = "now"
+        self.assertEqual(self.client.post(path).json["state"], "released")
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(claim.call_count, 2)
+
+    @patch.object(pay, "provider")
+    def test_edit_refuses_3ds_unknown_and_wrong_owner(self, provider):
+        row, claim, path = self.release_fixture()
+        for status in ("INIT_THREEDS", "CALLBACK_THREEDS"):
+            provider.return_value = dict(status="success", paymentStatus=status, conversationId=self.ref, token="xyz")
+            self.assertEqual(self.client.post(path).status_code, 409)
+        provider.side_effect = httpx.ReadTimeout("test")
+        self.assertEqual(self.client.post(path).status_code, 503)
+        for status in ("review", "paid", "starting"):
+            row["state"] = status
+            self.assertEqual(self.client.post(path).json["state"], status)
+        table = self.db.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+        self.assertEqual(self.client.post(path).status_code, 404)
+        table.select.return_value.eq.return_value.eq.assert_called_with("student_id", 9)
+        claim.assert_not_called()
+
+    @patch.object(pay, "provider")
+    def test_edit_loses_race_to_paid_callback(self, provider):
+        row, claim, path = self.release_fixture()
+        provider.return_value = dict(status="no_payment", token="xyz", conversationId=self.ref)
+        def paid_before_claim():
+            row.update(state="paid", order_id="TEST")
+            return MagicMock(data=[])
+        claim.side_effect = paid_before_claim
+        self.assertEqual(self.client.post(path).json["state"], "paid")
+
+    @patch.object(pay, "provider")
+    def test_released_payment_still_handles_late_callback(self, provider):
+        row, _, _ = self.release_fixture()
+        row.update(released_at="now", page_url=None)
+        provider.return_value = self.data
+        self.db.rpc.return_value.execute.return_value.data = "TEST"
+        self.client.post("/api/checkout/callback/" + self.ref, data={"token": "xyz"})
+        self.db.rpc.assert_called_once_with("complete_expert_payment", {
+            "p_id": self.ref, "p_payment": "555", "p_amount": 2501, "p_mode": "sandbox"})
 
     def test_acknowledge_paid_receipt(self):
         self.login()
@@ -457,7 +521,8 @@ class CheckoutTests(unittest.TestCase):
 
         rec = self.client.get("/api/admin/push/recipients")
         self.assertEqual(rec.status_code, 200)
-        self.assertEqual(rec.json["summary"], {"total_experts": 3, "push_enabled_count": 3})
+        self.assertEqual(rec.json["summary"], {
+            "total_experts": 3, "push_enabled_count": 3, "whatsapp_enabled_count": 0, "whatsapp_ready": False})
         self.assertEqual(rec.json["facets"]["statuses"], ["Master", "Shining Expert"])
 
         post.return_value = httpx.Response(
@@ -488,6 +553,64 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(r2.json["total_recipients"], 1)
         sent_payload_2 = post.call_args.kwargs["json"]
         self.assertEqual([m["to"] for m in sent_payload_2], ["ExponentPushToken[tokenTwo222222]"])
+
+    def test_whatsapp_phone(self):
+        for raw, want in (("0532 111 22 33", "+905321112233"), ("+90 (532) 111-22-33", "+905321112233"),
+                          ("5321112233", "+905321112233"), ("0049 151 23456789", "+4915123456789"),
+                          ("+4915123456789", "+4915123456789"), ("151 2345678", None), ("", None), (None, None)):
+            self.assertEqual(pay.whatsapp_phone(raw), want, raw)
+
+    def test_admin_whatsapp_only_reaches_consenting_experts(self):
+        self.login()
+        send = {"body": "Bu akşama özel\nindirim!", "promo_code": "vip15"}
+        self.assertEqual(self.client.post("/api/admin/whatsapp", json=send).status_code, 403)
+        self.user["role"] = "admin"
+        students, choices = MagicMock(), MagicMock()
+        people = [
+            {"id": 1, "name": "Ayşe Yılmaz", "phone": "+905321112233", "country": "TR"},
+            {"id": 2, "name": "Elif", "phone": "+905329999999", "country": "TR"},  # changed phone after consent
+            {"id": 3, "name": "Lena", "phone": "+4915123456789", "country": "DE"},
+            {"id": 4, "name": "No consent", "phone": "+905324444444", "country": "TR"},
+        ]
+        students.select.return_value.execute.return_value.data = people
+        students.select.return_value.order.return_value.execute.return_value.data = people
+        choices.select.return_value.eq.return_value.execute.return_value.data = [
+            {"student_id": 1, "phone": "+905321112233"}, {"student_id": 2, "phone": "+905328888888"},
+            {"student_id": 3, "phone": "+4915123456789"}]
+        self.db.table.side_effect = lambda n: students if n == "shining_brows_student_database" else choices
+        with patch.object(pay, "whatsapp_config", return_value=None):
+            self.assertEqual(self.client.post("/api/admin/whatsapp", json=send).status_code, 503)
+
+        calls = []
+
+        def twilio(request):
+            calls.append({k: v[0] for k, v in parse_qs(request.content.decode()).items()})
+            return httpx.Response(status[0], json={"sid": "SM1", "code": 63024})
+
+        status = [201]
+        real = httpx.Client
+        cfg = ("AC1", "secret", "whatsapp:+15550001111", "HX1")
+        with (patch.object(pay, "whatsapp_config", return_value=cfg),
+              patch.object(pay.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(twilio), **kw))):
+            rec = self.client.get("/api/admin/push/recipients").json
+            self.assertEqual([r["id"] for r in rec["recipients"] if r["whatsapp_enabled"]], [1, 3])
+            self.assertNotIn("+90532", str(rec))
+            r = self.client.post("/api/admin/whatsapp", json=send)
+            self.assertEqual(r.json, {"sent": 2, "failed": 0, "total_recipients": 2})
+            self.assertEqual(sorted(c["To"] for c in calls), ["whatsapp:+4915123456789", "whatsapp:+905321112233"])
+            tr = next(c for c in calls if "+90" in c["To"])
+            self.assertEqual(json.loads(tr["ContentVariables"]),
+                             {"1": "Ayşe", "2": "Bu akşama özel indirim! Promosyon kodun: VIP15"})
+            self.assertEqual((tr["ContentSid"], tr["From"]), ("HX1", "whatsapp:+15550001111"))
+            calls.clear()
+            for target, reached in (({"student_ids": [3, 4]}, 1), ({"filters": {"country": "TR"}}, 1),
+                                    ({"student_ids": []}, 0)):
+                r = self.client.post("/api/admin/whatsapp", json={**send, **target})
+                self.assertEqual(r.json["total_recipients"], reached)
+            self.assertEqual(len(calls), 2)
+            status[0] = 400
+            self.assertEqual(self.client.post("/api/admin/whatsapp", json=send).status_code, 502)
+            self.assertEqual(self.client.post("/api/admin/whatsapp", json={"body": "x"}).status_code, 400)
 
     def test_order_status_update_accepts_uuid_order_id(self):
         import app as srv

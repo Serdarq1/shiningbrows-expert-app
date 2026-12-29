@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="tr">
+<body style="margin:0;background:#faf7f2;font:16px/1.6 Arial,sans-serif;color:#241e1a">
+  <div style="max-width:520px;margin:auto;padding:36px 24px">
+    <img src="{{ logo_url }}" width="112" alt="Shining Brows">
+    <h1 style="font-size:24px">Siparişiniz kargoya verildi!</h1>
+    <p>Merhaba{% if name %} {{ name }}{% endif %},</p>
+    <p><strong>{{ number }}</strong> numaralı siparişinizi kargo firmasına teslim ettik.</p>
+    <p>Detayları Shining Brows Expert uygulamasındaki Siparişler bölümünden görebilirsiniz.</p>
+    <p>Shining Brows ekibi</p>
+  </div>
+</body>
+</html>
