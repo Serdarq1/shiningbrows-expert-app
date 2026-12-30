@@ -190,6 +190,44 @@ class CheckoutTests(unittest.TestCase):
         provider.assert_called_once()
         self.assertEqual(provider.call_args.args[1], pay.DETAIL)
 
+    def test_decline_requires_matching_signed_post_callback_checks(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        row = dict(self.payment, state="review")
+        failure = dict(self.data, paymentStatus="FAILURE", signature="already-verified")
+        def decide(data, seconds):
+            return pay.verification_update(row, data, "failed", now + timedelta(seconds=seconds))
+        self.assertEqual(decide(failure, 0)["state"], "review")
+        row["callback_seen_at"] = now.isoformat()
+        row.update(decide(failure, 0))
+        self.assertEqual(decide(failure, 89)["state"], "review")
+        for change in (dict(signature=None), dict(paymentId="different"), dict(price=1),
+                       dict(paymentStatus="SUCCESS", fraudStatus=-1)):
+            self.assertEqual(decide(dict(failure, **change), 120)["state"], "review")
+        self.assertEqual(decide(failure, 90)["state"], "failed")
+        for state in ("expired","pending","review"):
+            self.assertEqual(pay.verification_update(row, {}, state, now)["state"], "review")
+
+    @patch.object(pay, "provider")
+    def test_early_failure_then_successful_3ds_callback(self, provider):
+        row, claim, _ = self.release_fixture()
+        table = self.db.table.return_value
+        table.update.return_value.eq.return_value.eq.return_value.execute.side_effect = (
+            lambda: row.update(table.update.call_args.args[0]))
+        provider.side_effect = [dict(self.data, paymentStatus="FAILURE"), self.data]
+        result = self.client.post("/api/checkout/status/"+self.ref)
+        self.assertEqual(result.json["state"], "review")
+        self.assertIsNone(result.json["url"])
+        self.db.rpc.assert_not_called()
+        def settle():
+            row.update(state="paid", order_id="TEST")
+            return MagicMock(data="TEST")
+        self.db.rpc.return_value.execute.side_effect = settle
+        reply = self.client.post("/api/checkout/callback/"+self.ref, data={"token":"xyz"})
+        self.assertIn("Ödeme onaylandı", reply.get_data(as_text=True))
+        self.assertEqual(self.db.rpc.call_count, 1)
+        claim.assert_not_called()
+
     def test_forged_callback(self):
         self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data=[self.payment]
         r=self.client.post("/api/checkout/callback/"+self.ref,data={"token":"wrong"})
@@ -244,7 +282,9 @@ class CheckoutTests(unittest.TestCase):
         table.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [self.payment]
         r = self.client.post("/api/checkout/callback/"+self.ref, data={"token": "xyz"})
         self.assertEqual(r.status_code, 200)
-        table.update.assert_not_called()
+        self.assertEqual(table.update.call_args.args[0]["state"], "review")
+        self.assertIn("callback_seen_at", table.update.call_args.args[0])
+        self.assertNotIn("tamamlanamadı", r.get_data(as_text=True))
         self.db.rpc.assert_not_called()
 
     @patch.object(pay, "provider", side_effect=httpx.ReadTimeout("test"))
@@ -291,7 +331,13 @@ class CheckoutTests(unittest.TestCase):
         row, claim, path = self.release_fixture()
         for status in ("INIT_THREEDS", "CALLBACK_THREEDS"):
             provider.return_value = dict(status="success", paymentStatus=status, conversationId=self.ref, token="xyz")
-            self.assertEqual(self.client.post(path).status_code, 409)
+            table = self.db.table.return_value
+            read = table.select.return_value.eq.return_value.limit.return_value.execute
+            read.return_value.data = [dict(row, state="review")]
+            reply = self.client.post(path)
+            self.assertEqual(table.update.call_args.args[0]["state"], "review")
+            self.assertEqual(reply.json["state"], "review")
+            self.assertIsNone(reply.json["url"])
         provider.side_effect = httpx.ReadTimeout("test")
         self.assertEqual(self.client.post(path).status_code, 503)
         for status in ("review", "paid", "starting"):

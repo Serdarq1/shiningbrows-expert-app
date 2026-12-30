@@ -98,8 +98,10 @@ def payment_state(row, data):
     if row["token"] != data.get("token") or data.get("conversationId") != row["id"]:
         raise ValueError("payment mismatch")
     status = data.get("paymentStatus")
-    if status in (None, "", "INIT", "INIT_THREEDS", "CALLBACK_THREEDS"):
-        return "pending"
+    if status in ("INIT_THREEDS", "CALLBACK_THREEDS"):
+        return "review"
+    if status in (None, "", "INIT"):
+        return "review" if data.get("paymentId") or data.get("fraudStatus") == -1 else "pending"
     if status == "FAILURE" or data.get("fraudStatus") == -1:
         return "failed"
     if (data.get("basketId") != row["id"] or data.get("currency") != "TRY"
@@ -109,6 +111,33 @@ def payment_state(row, data):
             and data["fraudStatus"] == 1 and data.get("paymentId")):
         return "paid"
     return "review"
+
+
+def verification_update(row, result, state, now):
+    """Keep the active checkout until the provider confirms a final result."""
+    if state == "paid":
+        return {}
+    review = {"state": "review", "decline_seen_at": None, "decline_payment_id": None}
+    if state == "failed":
+        # The callback is a timing signal only. The authenticated DETAIL response
+        # must independently show the same signed decline twice after the return.
+        pid = result.get("paymentId")
+        if not (row.get("callback_seen_at") and result.get("signature") and pid
+                and result.get("price") is not None and result.get("paidPrice") is not None
+                and all(signed_value(k, result[k]) == signed_value(k, row["amount"])
+                        for k in ("price", "paidPrice"))
+                and result.get("basketId") == row["id"] and result.get("currency") == "TRY"
+                and result.get("paymentStatus") == "FAILURE"):
+            return review
+        first = row.get("decline_seen_at")
+        if first and row.get("decline_payment_id") == str(pid):
+            if now - datetime.fromisoformat(first.replace("Z", "+00:00")) >= timedelta(seconds=90):
+                return {"state": "failed", "page_url": None}
+            return {"state": "review"}
+        return {"state": "review", "decline_seen_at": now.isoformat(), "decline_payment_id": str(pid)}
+    if state == "review" or row["state"] == "review" or row.get("callback_seen_at"):
+        return review
+    return {"state": state}
 
 
 def delivery(body):
@@ -597,6 +626,9 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             # A late success may settle a closed checkout. Never reopen its payment URL.
             if closed and state != "paid":
                 return find(TABLE, id=row["id"]) or row
+            changes = verification_update(row, result, state, datetime.now(timezone.utc))
+            if changes:
+                state = changes["state"]
             if release and row["state"] == "pending" and state == "pending":
                 # Never detach an authorization, 3DS flow, or ambiguous result.
                 if (result.get("paymentId") is not None or
@@ -609,8 +641,6 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                            .eq("id", row["id"]).eq("student_id", row["student_id"])
                            .eq("state", "pending").is_("released_at", "null").execute().data)
                 return claimed[0] if claimed else find(TABLE, id=row["id"], student_id=row["student_id"])
-            if state == "pending" and row["state"] == "review":
-                return row
             if state == "paid":
                 ref = db.rpc("complete_expert_payment", {"p_id": row["id"], "p_payment": str(result["paymentId"]),
                              "p_amount": row["amount"], "p_mode": cfg[0]}).execute().data
@@ -637,10 +667,13 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                         app.logger.warning("Paid order receipt unavailable for %s", row["id"])
                 return find(TABLE, id=row["id"])
         elif age > timedelta(minutes=2):
-            state = "expired"
+            changes = {"state": "expired"}
         else:
             return row
-        db.table(TABLE).update({"state": state}).eq("id", row["id"]).eq("state", row["state"]).execute()
+        write = db.table(TABLE).update(changes).eq("id", row["id"]).eq("state", row["state"])
+        if changes["state"] == "failed":
+            write = write.eq("decline_seen_at", row["decline_seen_at"]).eq("decline_payment_id", row["decline_payment_id"])
+        write.execute()
         return find(TABLE, id=row["id"])
 
     @api.post("/reconcile")
@@ -669,9 +702,15 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         row = find(TABLE, id=str(ref))
         if not row or not row["token"] or not hmac.compare_digest(row["token"].encode(), request.form.get("token","").encode()):
             abort(400)
+        if row["state"] in ("pending", "review") and not row.get("callback_seen_at"):
+            # Block resume/release even if the subsequent provider lookup times out.
+            seen = datetime.now(timezone.utc).isoformat()
+            get_db().table(TABLE).update({"callback_seen_at": seen, "state": "review"}).eq(
+                "id", row["id"]).in_("state", ["pending", "review"]).is_("callback_seen_at", "null").execute()
+            row = find(TABLE, id=row["id"])
         updated = reconcile(row)
         text = {"paid": "Ödeme onaylandı.", "failed": "Ödeme tamamlanamadı."}.get(
-            updated["state"], "Ödeme kontrol ediliyor.")
+            updated["state"], "Ödemen kontrol ediliyor. Lütfen tekrar ödeme yapma.")
         return ('<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
                 '<main style="font:17px system-ui;padding:48px 24px;text-align:center"><h2>Shining Brows</h2>'
                 f'<p>{text}</p>Bu pencereyi kapatıp uygulamaya dönebilirsin.</main>')
