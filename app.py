@@ -1055,6 +1055,10 @@ def send_order_emails(
     """Customer receipt + admin notification. Never raises; email must not fail an order."""
     result: Dict[str, Any] = {"customer": {"ok": False}, "admin": {"ok": False}}
     try:
+        points_used = int(student.get("order_points_used") or 0)
+        points_discount = float(student.get("order_points_discount") or 0)
+        is_full_points = points_used > 0 and subtotal <= 0
+        display_subtotal = subtotal + points_discount if points_used > 0 else subtotal
         context = {
             "order_id": format_order_number(order_id),
             "raw_order_id": order_id if order_id is not None else "-",
@@ -1063,6 +1067,10 @@ def send_order_emails(
             "customer_email": student.get("email") or "-",
             "customer_phone": student.get("phone") or "-",
             "paid_delivery": student.get("paid_delivery"),
+            "points_used": points_used,
+            "points_used_text": f"{points_used:,}".replace(",", "."),
+            "points_discount_text": format_try(points_discount),
+            "is_full_points": is_full_points,
             "items": [
                 {
                     "name": item["name"],
@@ -1072,7 +1080,7 @@ def send_order_emails(
                 }
                 for item in items
             ],
-            "subtotal_text": format_try(subtotal),
+            "subtotal_text": format_try(display_subtotal),
             "total_text": format_try(subtotal),
             "total_qty": total_qty,
             "cta_url": f"{APP_BASE_URL}/dashboard#urunler",
@@ -1257,16 +1265,38 @@ def api_orders() -> Any:
                 item["order_number"] = format_order_number(item.get("id"))
             if items:
                 try:
-                    payments = (supabase.table("expert_payments").select("order_id,student_id,delivery,amount")
-                                .eq("mode", "live").eq("state", "paid")
-                                .in_("order_id", [str(i["id"]) for i in items]).execute().data)
+                    try:
+                        payments = (
+                            supabase.table("expert_payments")
+                            .select("order_id,student_id,delivery,amount,points_used,points_discount")
+                            .eq("mode", "live")
+                            .eq("state", "paid")
+                            .in_("order_id", [str(i["id"]) for i in items])
+                            .execute()
+                            .data
+                        )
+                    except Exception:
+                        payments = (
+                            supabase.table("expert_payments")
+                            .select("order_id,student_id,delivery,amount")
+                            .eq("mode", "live")
+                            .eq("state", "paid")
+                            .in_("order_id", [str(i["id"]) for i in items])
+                            .execute()
+                            .data
+                        )
                     paid = {p["order_id"]: p for p in payments}
                     for item in items:
                         payment = paid.get(str(item["id"]))
                         if payment and (student.get("role") == "admin" or payment["student_id"] == student["id"]):
                             shipping = dict(payment["delivery"])
                             invoice = shipping.pop("billing", None)
-                            item.update(delivery=shipping, paid_amount=payment["amount"])
+                            item.update(
+                                delivery=shipping,
+                                paid_amount=payment["amount"],
+                                points_used=int(payment.get("points_used") or 0),
+                                points_discount=float(payment.get("points_discount") or 0),
+                            )
                             if student.get("role") == "admin" and invoice:
                                 item["billing"] = invoice
                 except Exception:

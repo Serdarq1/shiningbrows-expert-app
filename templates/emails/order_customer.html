@@ -77,9 +77,21 @@
           <tr>
             <td style="padding:16px 32px 0 32px;">
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%">
+                {% if points_used %}
                 <tr>
-                  <td style="padding-top:6px; font-family:Helvetica,Arial,sans-serif; font-size:13px; color:#a0a6b0;">Toplam adet</td>
-                  <td align="right" style="padding-top:6px; font-family:Helvetica,Arial,sans-serif; font-size:13px; color:#a0a6b0;">{{ total_qty }}</td>
+                  <td style="font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#8a6b24; font-weight:bold;">Kullanılan ödül puanı</td>
+                  <td align="right" style="font-family:Helvetica,Arial,sans-serif; font-size:14px; color:#8a6b24; font-weight:bold; white-space:nowrap;">-{{ points_used_text }} Puan (-{{ points_discount_text }})</td>
+                </tr>
+                {% endif %}
+                {% if paid_delivery or points_used %}
+                <tr>
+                  <td style="padding-top:6px; font-family:Helvetica,Arial,sans-serif; font-size:15px; color:#0f172a; font-weight:bold;">{% if is_full_points %}Ödeme yöntemi{% else %}Kartla ödenen{% endif %}</td>
+                  <td align="right" style="padding-top:6px; font-family:Helvetica,Arial,sans-serif; font-size:15px; color:#0f172a; font-weight:bold; white-space:nowrap;">{% if is_full_points %}Ödül puanı ile ödendi{% else %}{{ total_text }}{% endif %}</td>
+                </tr>
+                {% endif %}
+                <tr>
+                  <td style="padding-top:6px; font-family:Helvetica,Arial,sans-serif; font-size:13px; color:#5b6472;">Toplam adet</td>
+                  <td align="right" style="padding-top:6px; font-family:Helvetica,Arial,sans-serif; font-size:13px; color:#5b6472;">{{ total_qty }}</td>
                 </tr>
               </table>
             </td>
@@ -90,8 +102,13 @@
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color:#fff9e8; border-radius:8px;">
                 <tr>
                   <td style="padding:14px 16px; font-family:Helvetica,Arial,sans-serif; font-size:13px; line-height:20px; color:#6b5a2a;">
+                    {% if paid_delivery or points_used %}
+                    Ödemeniz onaylandı, siparişiniz hazırlanıyor.<br>
+                    Shining Brows ile güzellikte fark yaratın.
+                    {% else %}
                     Sipariş onayından sonra size WhatsApp üzerinden Mail-order linki gönderilecektir.<br>
                     Shining Brows ile güzellikte fark yaratın.
+                    {% endif %}
                   </td>
                 </tr>
               </table>
@@ -102,7 +119,7 @@
             <td style="padding:24px 32px 0 32px;">
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%">
                 <tr>
-                  <td align="center" bgcolor="#caa24a" style="background-color:#caa24a; border-radius:8px;">
+                  <td align="center" bgcolor="#947022" style="background-color:#947022; border-radius:8px;">
                     <a href="{{ cta_url }}" style="display:block; padding:14px 20px; font-family:Helvetica,Arial,sans-serif; font-size:15px; font-weight:bold; color:#ffffff; text-decoration:none;">
                       Siparişlerimi Görüntüle
                     </a>
@@ -113,7 +130,7 @@
           </tr>
 
           <tr>
-            <td style="padding:24px 32px 32px 32px; font-family:Helvetica,Arial,sans-serif; font-size:11px; line-height:18px; color:#a0a6b0;">
+            <td style="padding:24px 32px 32px 32px; font-family:Helvetica,Arial,sans-serif; font-size:12px; line-height:18px; color:#5b6472;">
               Shining Brows Academy · Bu e-posta sipariş onayınız için otomatik olarak gönderilmiştir.
             </td>
           </tr>

@@ -751,3 +751,299 @@ class CheckoutTests(unittest.TestCase):
         deleted = self.client.delete("/api/admin/push/audiences/7")
         self.assertEqual(deleted.status_code, 200)
         self.assertTrue(deleted.json["ok"])
+
+    def test_reward_points_plan_math_and_iyzico_floor(self):
+        # Fractional discounted total: ₺1,746.50 (174650 cents), balance 2000
+        # Full payment takes ceil(1746.50) = 1747 points -> ₺0 card
+        full = pay.compute_points_plan(174650, 2, 2000, 1747)
+        self.assertIsNone(full["error"])
+        self.assertEqual(full["points_used"], 1747)
+        self.assertEqual(full["points_discount_cents"], 174650)
+        self.assertEqual(full["card_cents"], 0)
+        self.assertTrue(full["can_pay_full"])
+
+        # Partial payment leaving ₺0.50 (< ₺1.00 iyzico minimum) is rejected
+        bad_rem = pay.compute_points_plan(174650, 2, 2000, 1746)
+        self.assertIsNotNone(bad_rem["error"])
+
+        # Partial payment leaving ₺1.50 (>= ₺1.00) succeeds
+        ok_partial = pay.compute_points_plan(174650, 2, 2000, 1745)
+        self.assertIsNone(ok_partial["error"])
+        self.assertEqual(ok_partial["points_used"], 1745)
+        self.assertEqual(ok_partial["points_discount_cents"], 174500)
+        self.assertEqual(ok_partial["card_cents"], 150)
+
+        # Insufficient balance rejected
+        low = pay.compute_points_plan(174650, 2, 100, 500)
+        self.assertIsNotNone(low["error"])
+
+    def test_checkout_setup_handles_velora_outage_gracefully(self):
+        self.login()
+        self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+        self.db.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.is_.return_value.is_.return_value.limit.return_value.execute.return_value.data = []
+        with patch.object(pay.rewards, "resolve_verified_account", side_effect=RuntimeError("velora down")):
+            r = self.client.get("/api/checkout")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["rewards"], {"available": False, "linked": False, "balance": None})
+
+    @patch.object(pay, "provider")
+    def test_full_points_live_checkout_skips_iyzico_and_tckn(self, provider):
+        self.login()
+        client_uuid = str(uuid4())
+        address = {"name": "Ayşe Yılmaz", "phone": "05321112233", "address": "Bağdat Cad No 10", "city": "İstanbul"}
+        live_cfg = ("live", "live-key", "live-secret")
+
+        with (
+            patch.object(pay, "config", return_value=live_cfg),
+            patch.object(pay.rewards, "resolve_verified_account", return_value={"client_id": client_uuid, "balance": 3000}),
+            patch.object(pay.rewards, "commit_points", return_value={"ok": True, "status": "committed", "balance": 499}) as commit_mock,
+        ):
+            q = self.client.post("/api/checkout/quote", json={"items": self.items, "points": 2501})
+            self.assertEqual(q.status_code, 200)
+            self.assertEqual(q.json["cents"], 0)
+            self.assertEqual(q.json["points_used"], 2501)
+            self.assertEqual(q.json["points_discount_cents"], 250100)
+
+            paid_row = {
+                "id": self.ref,
+                "student_id": 9,
+                "mode": "live",
+                "state": "paid",
+                "amount": 0,
+                "points_used": 2501,
+                "points_discount": 2501.0,
+                "points_state": "committed",
+                "items": q.json["items"],
+                "delivery": address,
+                "page_url": None,
+                "order_id": "2ee1e249-e0df-4b94-b01e-1b63115d7fc1",
+            }
+            self.db.rpc.return_value.execute.return_value.data = paid_row["order_id"]
+            self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [paid_row]
+
+            # Notice: NO identity (TCKN) supplied! Should succeed cleanly for ₺0 points order.
+            s = self.client.post(
+                "/api/checkout/start",
+                json={**address, "items": self.items, "points": 2501, "cents": 0, "attempt": q.json["attempt"]},
+            )
+            self.assertEqual(s.status_code, 200)
+            self.assertEqual(s.json["state"], "paid")
+            self.assertEqual(s.json["points_used"], 2501)
+            provider.assert_not_called()
+            commit_mock.assert_called_once()
+            self.notify.assert_called_once()
+            notify_user = self.notify.call_args.args[1]
+            self.assertEqual(notify_user["order_points_used"], 2501)
+            self.assertEqual(notify_user["order_points_discount"], 2501.0)
+
+    @patch.object(pay, "provider")
+    def test_full_points_sandbox_never_deducts_real_velora_points(self, provider):
+        self.login()
+        client_uuid = str(uuid4())
+        address = {"name": "Ayşe Yılmaz", "phone": "05321112233", "address": "Bağdat Cad No 10", "city": "İstanbul"}
+        with (
+            patch.object(pay.rewards, "resolve_verified_account", return_value={"client_id": client_uuid, "balance": 3000}),
+            patch.object(pay.rewards, "commit_points") as commit_mock,
+            patch.object(pay.rewards, "hold_points") as hold_mock,
+        ):
+            q = self.client.post("/api/checkout/quote", json={"items": self.items, "points": 2501})
+            self.assertEqual(q.status_code, 200)
+            self.assertEqual(q.json["cents"], 0)
+            paid_row = {
+                "id": self.ref, "student_id": 9, "mode": "sandbox", "state": "paid", "amount": 0,
+                "points_used": 2501, "points_discount": 2501.0, "points_state": "none",
+                "items": q.json["items"], "delivery": address, "page_url": None, "order_id": "TEST-12345678",
+            }
+            self.db.rpc.return_value.execute.return_value.data = "TEST-12345678"
+            self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [paid_row]
+            s = self.client.post(
+                "/api/checkout/start",
+                json={**address, "items": self.items, "points": 2501, "cents": 0, "attempt": q.json["attempt"]},
+            )
+            self.assertEqual(s.status_code, 200)
+            self.assertEqual(s.json["state"], "paid")
+            provider.assert_not_called()
+            commit_mock.assert_not_called()
+            hold_mock.assert_not_called()
+
+    @patch.object(pay, "provider")
+    def test_split_points_hold_release_on_init_failure_and_commit_on_paid(self, provider):
+        self.login()
+        client_uuid = str(uuid4())
+        address = {"name": "Ayşe Yılmaz", "phone": "05321112233", "address": "Bağdat Cad No 10", "city": "İstanbul", "identity": "11111111111"}
+        live_cfg = ("live", "live-key", "live-secret")
+
+        with (
+            patch.object(pay, "config", return_value=live_cfg),
+            patch.object(pay.rewards, "resolve_verified_account", return_value={"client_id": client_uuid, "balance": 1000}),
+            patch.object(pay.rewards, "hold_points", return_value={"ok": True, "status": "held", "balance": 500}) as hold_mock,
+            patch.object(pay.rewards, "release_points", return_value={"ok": True, "status": "released", "balance": 1000}) as release_mock,
+        ):
+            q = self.client.post("/api/checkout/quote", json={"items": self.items, "points": 500})
+            self.assertEqual(q.status_code, 200)
+            self.assertEqual(q.json["points_used"], 500)
+            self.assertEqual(q.json["cents"], 200100)
+            # Basket items sum must equal card paidPrice (2001.00 TRY)
+            self.assertAlmostEqual(sum(i["line_total"] for i in q.json["items"]), 2001.0, places=2)
+
+            # 1) If iyzico INIT fails, held points MUST be released immediately
+            provider.side_effect = httpx.ConnectError("down")
+            fail_res = self.client.post(
+                "/api/checkout/start",
+                json={**address, "items": self.items, "points": 500, "cents": 200100, "attempt": q.json["attempt"]},
+            )
+            self.assertEqual(fail_res.status_code, 502)
+            hold_mock.assert_called_once()
+            release_mock.assert_called_once()
+
+            # 2) If Velora rejects hold (insufficient), iyzico must NEVER be called
+            hold_mock.reset_mock()
+            provider.reset_mock()
+            provider.side_effect = None
+            hold_mock.return_value = {"ok": False, "status": "insufficient", "balance": 100}
+            q2 = self.client.post("/api/checkout/quote", json={"items": self.items, "points": 500})
+            low_res = self.client.post(
+                "/api/checkout/start",
+                json={**address, "items": self.items, "points": 500, "cents": 200100, "attempt": q2.json["attempt"]},
+            )
+            self.assertEqual(low_res.status_code, 409)
+            provider.assert_not_called()
+
+        # 3) On successful callback for a split held order, points are committed once
+        held_row = {
+            "id": self.ref, "student_id": 9, "mode": "live", "state": "pending", "amount": 2001.0,
+            "points_used": 500, "points_discount": 500.0, "points_state": "held", "reward_client_id": client_uuid,
+            "token": "xyz", "page_url": "https://sandbox-cpp.iyzipay.com/x",
+            "items": self.items, "delivery": address, "created_at": "2026-12-30T10:00:00+00:00",
+        }
+        detail = {
+            "status": "success", "paymentStatus": "SUCCESS", "fraudStatus": 1, "token": "xyz",
+            "conversationId": self.ref, "basketId": self.ref, "currency": "TRY",
+            "price": 2001.0, "paidPrice": 2001.0, "paymentId": "pay-999", "signature": "",
+        }
+        detail["signature"] = pay.digest("live-secret", f"SUCCESS:pay-999:TRY:{self.ref}:{self.ref}:2001:2001:xyz")
+        self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [held_row]
+        self.db.rpc.return_value.execute.return_value.data = "order-uuid-123"
+        with (
+            patch.object(pay, "config", return_value=live_cfg),
+            patch.object(pay, "provider", return_value=detail),
+            patch.object(pay.rewards, "commit_points", return_value={"ok": True, "status": "committed"}) as commit_mock,
+        ):
+            cb = self.client.post("/api/checkout/callback/" + self.ref, data={"token": "xyz"})
+            self.assertEqual(cb.status_code, 200)
+            commit_mock.assert_called_once_with(client_uuid, self.ref, 500, "order-uuid-123")
+
+    @patch.object(pay, "provider")
+    def test_split_points_released_on_edit_cart_and_expired(self, provider):
+        row, claim, _ = self.release_fixture()
+        client_uuid = str(uuid4())
+        row.update(
+            mode="live",
+            state="pending",
+            amount=2001.0,
+            points_used=500,
+            points_discount=500.0,
+            points_state="held",
+            reward_client_id=client_uuid,
+            page_url="https://cpp.iyzipay.com/x",
+        )
+        claim.return_value.data = [dict(row, released_at="now", page_url=None)]
+        live_cfg = ("live", "live-key", "live-secret")
+        provider.return_value = {"status": "no_payment", "token": "xyz", "conversationId": self.ref}
+        with (
+            patch.object(pay, "config", return_value=live_cfg),
+            patch.object(pay.rewards, "release_points", return_value={"ok": True, "status": "released"}) as rel_mock,
+        ):
+            r = self.client.post("/api/checkout/release/" + self.ref)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json["state"], "released")
+            rel_mock.assert_called_once_with(self.ref)
+
+        # Also test expired checkout releases held points
+        row.update(state="pending", released_at=None, points_state="held", created_at="2025-01-01T00:00:00+00:00")
+        table = self.db.table.return_value
+        table.update.return_value.eq.return_value.eq.return_value.execute.side_effect = (
+            lambda: row.update(table.update.call_args.args[0])
+        )
+        with (
+            patch.object(pay, "config", return_value=live_cfg),
+            patch.object(pay.rewards, "release_points", return_value={"ok": True, "status": "released"}) as rel_mock2,
+        ):
+            r2 = self.client.post("/api/checkout/status/" + self.ref)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.json["state"], "expired")
+            rel_mock2.assert_called_once_with(self.ref)
+
+    def test_promo_and_points_stacking(self):
+        self.login()
+        client_uuid = str(uuid4())
+        with (
+            patch.object(pay, "best_offer", return_value=("VIP10", 25010, None)),
+            patch.object(pay.rewards, "resolve_verified_account", return_value={"client_id": client_uuid, "balance": 1000}),
+        ):
+            # Subtotal 2501.00 - 250.10 promo = 2250.90 (225090 cents); minus 500 points = 1750.90 card
+            q = self.client.post("/api/checkout/quote", json={"items": self.items, "promo_code": "VIP10", "points": 500})
+            self.assertEqual(q.status_code, 200)
+            self.assertEqual(q.json["promo_code"], "VIP10")
+            self.assertEqual(q.json["discount_cents"], 25010)
+            self.assertEqual(q.json["points_used"], 500)
+            self.assertEqual(q.json["points_discount_cents"], 50000)
+            self.assertEqual(q.json["cents"], 175090)
+
+    def test_unverified_expert_cannot_spend_points(self):
+        self.login()
+        address = {"name": "Ayşe Yılmaz", "phone": "05321112233", "address": "Bağdat Cad No 10", "city": "İstanbul"}
+        with patch.object(pay.rewards, "resolve_verified_account", return_value=None):
+            q = self.client.post("/api/checkout/quote", json={"items": self.items, "points": 100})
+            self.assertEqual(q.status_code, 400)
+            s = self.client.post("/api/checkout/start", json={**address, "items": self.items, "points": 100, "cents": 240100})
+            self.assertEqual(s.status_code, 409)
+
+    def test_order_emails_include_points_breakdown_and_omit_mail_order(self):
+        import os
+        from jinja2 import Environment, FileSystemLoader
+        tpl_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates", "emails")
+        env = Environment(loader=FileSystemLoader(tpl_dir))
+        base = {
+            "logo_url": "https://example.com/logo.png",
+            "customer_name": "Ayşe Yılmaz",
+            "customer_email": "ayse@example.com",
+            "customer_phone": "+905321112233",
+            "paid_delivery": {"address": "Bağdat Cad No 10", "city": "İstanbul"},
+            "invoice": [],
+            "items": [{"name": "Kaş Vitamini", "qty": 1, "unit_price_text": "2.501,00 ₺", "line_total_text": "2.501,00 ₺"}],
+            "total_qty": 1,
+            "order_date": "30.12.2026 14:00",
+            "subtotal_text": "2.501,00 ₺",
+            "cta_url": "https://example.com/orders",
+        }
+
+        for tpl_name in ("order_customer.html", "order_admin.html"):
+            tpl = env.get_template(tpl_name)
+            # 1) 100% points order
+            full_html = tpl.render(
+                **base,
+                order_id="SB-FULLPTS1",
+                total_text="0,00 ₺",
+                points_used=2501,
+                points_used_text="2.501",
+                points_discount_text="2.501,00 ₺",
+                is_full_points=True,
+            )
+            self.assertIn("2.501 Puan", full_html)
+            self.assertIn("Ödül puanı ile ödendi", full_html)
+            self.assertNotIn("mail-order", full_html.lower())
+
+            # 2) Split card + points order
+            split_html = tpl.render(
+                **base,
+                order_id="SB-SPLITP01",
+                total_text="2.001,00 ₺",
+                points_used=500,
+                points_used_text="500",
+                points_discount_text="500,00 ₺",
+                is_full_points=False,
+            )
+            self.assertIn("500 Puan", split_html)
+            self.assertIn("2.001,00 ₺", split_html)
+            self.assertNotIn("mail-order", split_html.lower())

@@ -1,6 +1,7 @@
 """Hosted checkout. Only server-verified, approved payments can create orders."""
 import anniversary
 from billing import parse_billing
+import rewards
 import base64
 import hashlib
 import hmac
@@ -380,6 +381,73 @@ def send_whatsapp(cfg, recipients, message):
     return sum(results), len(results) - sum(results)
 
 
+def parse_requested_points(raw):
+    if raw in (None, "", 0, "0"):
+        return 0
+    if isinstance(raw, bool):
+        abort(400)
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        abort(400)
+    if val < 0 or val > 10_000_000:
+        abort(400)
+    return val
+
+
+def compute_points_plan(discounted_cents, line_count, balance, requested_points):
+    """Apply whole-point Velora balance (1 Puan = 1 TRY) after offer discounts.
+
+    Enforces iyzico's minimum 1.00 TRY / 0.01-per-line floor for partial card
+    payments, while allowing ceil(total) points to pay 100% with 0.00 TRY card.
+    """
+    safe_balance = max(0, int(balance or 0))
+    full_points = (discounted_cents + 99) // 100 if discounted_cents > 0 else 0
+    min_card_cents = max(100, max(1, int(line_count)))
+    max_partial_points = max(0, (discounted_cents - min_card_cents) // 100)
+    can_pay_full = full_points > 0 and safe_balance >= full_points
+    max_usable_points = full_points if can_pay_full else min(safe_balance, max_partial_points)
+
+    plan = {
+        "points_used": 0,
+        "points_discount_cents": 0,
+        "card_cents": discounted_cents,
+        "full_points": full_points,
+        "max_partial_points": max_partial_points,
+        "max_usable_points": max_usable_points,
+        "can_pay_full": can_pay_full,
+        "error": None,
+    }
+    if requested_points <= 0:
+        return plan
+    if requested_points > safe_balance:
+        plan["error"] = "Yeterli ödül puanın yok."
+        return plan
+    if full_points > 0 and requested_points >= full_points:
+        if safe_balance < full_points:
+            plan["error"] = "Yeterli ödül puanın yok."
+            return plan
+        plan["points_used"] = full_points
+        plan["points_discount_cents"] = discounted_cents
+        plan["card_cents"] = 0
+        return plan
+
+    pts_cents = requested_points * 100
+    card_cents = discounted_cents - pts_cents
+    if card_cents < min_card_cents:
+        plan["error"] = (
+            "Kartla ödenecek tutar en az ₺1,00 olmalıdır. "
+            "Puan miktarını azaltabilir veya kalan tutarı puanla tamamlayabilirsin."
+        )
+        return plan
+    plan["points_used"] = requested_points
+    plan["points_discount_cents"] = pts_cents
+    plan["card_cents"] = card_cents
+    return plan
+
+
 def register(app, get_student, get_db, can_price, notify, order_number):
     api = Blueprint("checkout", __name__, url_prefix="/api/checkout")
 
@@ -414,24 +482,84 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         state = row["state"]
         if row.get("released_at") and state == "pending":
             state = "released"
-        return dict(id=row["id"], state=state, mode=row["mode"], amount=row["amount"],
-                    items=row["items"], delivery={k: v for k, v in row["delivery"].items() if k != "billing"}, url=row["page_url"] if state == "pending" else None,
-                    reference=(order_number(row["order_id"]) if row["mode"] == "live"
-                               else row["order_id"]) if state == "paid" else None)
+        points_used = int(row.get("points_used") or 0)
+        points_discount = float(row.get("points_discount") or 0)
+        return dict(
+            id=row["id"],
+            state=state,
+            mode=row["mode"],
+            amount=row["amount"],
+            points_used=points_used,
+            points_discount=points_discount,
+            points_state=row.get("points_state") or "none",
+            items=row["items"],
+            delivery={k: v for k, v in row["delivery"].items() if k != "billing"},
+            url=row["page_url"] if state == "pending" else None,
+            reference=(order_number(row["order_id"]) if row["mode"] == "live"
+                       else row["order_id"]) if state == "paid" else None,
+        )
+
+    def fetch_rewards_summary(db, user):
+        """Non-blocking balance lookup for checkout setup; never fails card checkout."""
+        try:
+            info = rewards.resolve_verified_account(db, user["id"])
+        except Exception:
+            app.logger.warning("Checkout rewards lookup unavailable")
+            return {"available": False, "linked": False, "balance": None}
+        if not info:
+            return {"available": True, "linked": False, "balance": 0}
+        return {"available": True, "linked": True, "balance": info["balance"]}
+
+    def sync_row_points(db, row, target_state, order_ref=None):
+        """Commit or release held Velora points for live checkouts (idempotent)."""
+        points_used = int(row.get("points_used") or 0)
+        if row.get("mode") != "live" or points_used <= 0:
+            return
+        points_state = row.get("points_state") or "none"
+        client_id = row.get("reward_client_id")
+        if target_state == "paid":
+            if points_state == "committed" or not client_id:
+                return
+            try:
+                res = rewards.commit_points(client_id, row["id"], points_used, order_ref)
+                if res.get("ok"):
+                    db.table(TABLE).update({"points_state": "committed"}).eq("id", row["id"]).execute()
+                else:
+                    app.logger.warning("Velora points commit rejected for %s: %s", row["id"], res.get("status"))
+            except Exception:
+                app.logger.warning("Velora points commit unavailable for %s", row["id"])
+        elif target_state in ("failed", "expired", "released"):
+            if points_state != "held":
+                return
+            try:
+                res = rewards.release_points(row["id"])
+                if res.get("ok"):
+                    db.table(TABLE).update({"points_state": "released"}).eq("id", row["id"]).execute()
+                else:
+                    app.logger.warning("Velora points release rejected for %s: %s", row["id"], res.get("status"))
+            except Exception:
+                app.logger.warning("Velora points release unavailable for %s", row["id"])
 
     @api.get("")
     def settings():
         user = account()
+        db = get_db()
         saved = find("expert_delivery", student_id=user["id"])
         cfg = config()
         mode = cfg[0] if cfg and can_price(user) else "off"
-        pending = get_db().table(TABLE).select("*").eq("student_id", user["id"]).eq(
+        pending = db.table(TABLE).select("*").eq("student_id", user["id"]).eq(
             "mode", mode).in_("state", ACTIVE + ["paid"]).is_("acknowledged_at", "null").is_("released_at", "null").limit(1).execute().data
-        return jsonify(mode=mode, pending=present(pending[0]) if pending else None,
-                       delivery=saved["delivery"] if saved else {
-                           "name": user.get("name") or "", "phone": user.get("phone") or "",
-                           "address": user.get("address") or user.get("adres") or "",
-                           "city": user.get("city") or ""})
+        rewards_summary = fetch_rewards_summary(db, user) if mode in ("live", "sandbox") else {"available": False, "linked": False, "balance": None}
+        return jsonify(
+            mode=mode,
+            pending=present(pending[0]) if pending else None,
+            rewards=rewards_summary,
+            delivery=saved["delivery"] if saved else {
+                "name": user.get("name") or "", "phone": user.get("phone") or "",
+                "address": user.get("address") or user.get("adres") or "",
+                "city": user.get("city") or "",
+            },
+        )
 
     @api.post("/delivery")
     def save_delivery():
@@ -468,10 +596,12 @@ def register(app, get_student, get_db, can_price, notify, order_number):
     def quotes():
         return URLSafeTimedSerializer(current_app.secret_key, salt="expert-checkout-v1")
 
-    def fingerprint(user, mode, lines, promo_code=None):
+    def fingerprint(user, mode, lines, promo_code=None, points_used=0):
         parts = [user["id"], mode, lines]
         if promo_code:
             parts.append(promo_code)
+        if points_used:
+            parts.append({"points": int(points_used)})
         return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
     @api.post("/quote")
@@ -481,20 +611,57 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             abort(403)
         data = body()
         db = get_db()
+        requested_points = parse_requested_points(data.get("points"))
         items, subtotal_cents = quote(db, data.get("items"))
         promo_code, discount_cents, promo_error = best_offer(db, user, subtotal_cents, data.get("promo_code"))
         if promo_error:
             return jsonify(error=promo_error), 400
-        final_items = discount_lines(items, subtotal_cents, discount_cents)
-        cents = subtotal_cents - discount_cents
+        discounted_cents = subtotal_cents - discount_cents
+
+        rewards_available = True
+        balance = 0
+        if requested_points > 0:
+            try:
+                info = rewards.resolve_verified_account(db, user["id"])
+            except Exception:
+                return jsonify(error="Ödül puanları şu an doğrulanamıyor. Puan kullanmadan devam edebilir veya birazdan tekrar deneyebilirsin."), 503
+            if not info:
+                return jsonify(error="Ödül puanı hesabın henüz doğrulanmamış."), 400
+            balance = info["balance"]
+
+        plan = compute_points_plan(discounted_cents, len(items), balance, requested_points)
+        if plan["error"]:
+            return jsonify(error=plan["error"]), 400
+
+        points_used = plan["points_used"]
+        points_discount_cents = plan["points_discount_cents"]
+        card_cents = plan["card_cents"]
+
+        if card_cents > 0:
+            final_items = discount_lines(items, subtotal_cents, discount_cents + points_discount_cents)
+        else:
+            final_items = discount_lines(items, subtotal_cents, discount_cents)
+
         cfg = config()
-        attempt = quotes().dumps([str(uuid4()), fingerprint(user, cfg[0], final_items, promo_code)]) if cfg else None
+        attempt = (
+            quotes().dumps([str(uuid4()), fingerprint(user, cfg[0], final_items, promo_code, points_used)])
+            if cfg
+            else None
+        )
         return jsonify(
             items=final_items,
             subtotal_cents=subtotal_cents,
             discount_cents=discount_cents,
             promo_code=promo_code,
-            cents=cents,
+            points_used=points_used,
+            points_discount_cents=points_discount_cents,
+            full_points=plan["full_points"],
+            max_partial_points=plan["max_partial_points"],
+            max_usable_points=plan["max_usable_points"],
+            can_pay_full=plan["can_pay_full"],
+            rewards_available=rewards_available,
+            rewards_balance=balance if requested_points > 0 else None,
+            cents=card_cents,
             shipping=0,
             currency="TRY",
             attempt=attempt,
@@ -508,17 +675,40 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         data = body()
         address = delivery(data)
         billing = parse_billing(data.get("billing"))
+        requested_points = parse_requested_points(data.get("points"))
         raw_lines, subtotal_cents = quote(db, data.get("items"))
         promo_code, discount_cents, promo_error = best_offer(db, user, subtotal_cents, data.get("promo_code"))
         if promo_error:
             return jsonify(error=promo_error), 409
-        lines = discount_lines(raw_lines, subtotal_cents, discount_cents)
-        cents = subtotal_cents - discount_cents
+        discounted_cents = subtotal_cents - discount_cents
+
+        reward_client_id = None
+        balance = 0
+        if requested_points > 0:
+            try:
+                info = rewards.resolve_verified_account(db, user["id"])
+            except Exception:
+                return jsonify(error="Ödül puanları şu an doğrulanamıyor. Puan kullanmadan devam edebilirsin."), 503
+            if not info:
+                return jsonify(error="Ödül puanı hesabın doğrulanamadı."), 409
+            reward_client_id = info["client_id"]
+            balance = info["balance"]
+
+        plan = compute_points_plan(discounted_cents, len(raw_lines), balance, requested_points)
+        if plan["error"]:
+            return jsonify(error=plan["error"]), 409
+
+        points_used = plan["points_used"]
+        points_discount_cents = plan["points_discount_cents"]
+        cents = plan["card_cents"]
+        lines = (
+            discount_lines(raw_lines, subtotal_cents, discount_cents + points_discount_cents)
+            if cents > 0
+            else discount_lines(raw_lines, subtotal_cents, discount_cents)
+        )
         if data.get("cents") != cents:
             abort(409)
-        identity = data.get("identity") if cfg[0] == "live" else "11111111111"
-        if not isinstance(identity, str) or not re.fullmatch(r"[1-9][0-9]{10}", identity):
-            abort(400)
+
         # Keep genuine contact information out of sandbox requests.
         sandbox = cfg[0] == "sandbox"
         if sandbox:
@@ -528,45 +718,46 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         email = "test@example.com" if sandbox else (user.get("email") or "").strip()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+[.][^@\s]+", email):
             abort(400)
+
+        # T.C. kimlik no is only required when iyzico card payment is used in live mode.
+        if cents > 0:
+            identity = data.get("identity") if cfg[0] == "live" else "11111111111"
+            if not isinstance(identity, str) or not re.fullmatch(r"[1-9][0-9]{10}", identity):
+                abort(400)
+        else:
+            identity = None
+
         # A repeated request reuses the primary key even after the original order settles.
         try:
             ref, expected = quotes().loads(data.get("attempt") or "", max_age=900)
         except (BadData, TypeError, ValueError):
             abort(409)
-        if expected != fingerprint(user, cfg[0], lines, promo_code):
+        if expected != fingerprint(user, cfg[0], lines, promo_code, points_used):
             abort(409)
+
         total = f"{Decimal(cents)/100:.2f}"
-        name, surname = address["name"].rsplit(None, 1)
-        shipping = {"address": address["address"], "city": address["city"], "country": "Turkey",
-                    "contactName": address["name"]}
-        invoice_address = shipping
         if billing:
-            invoice_address = {"address": billing["address"] + ", " + billing["district"],
-                               "city": billing["city"], "country": "Turkey", "contactName": billing["title"]}
             # Immutable payment snapshot. Never mix this with the saved delivery profile.
             address = dict(address, billing=billing)
-        callback = os.getenv("IYZICO_CALLBACK_BASE", "https://experts.shiningbrowsacademy.com").rstrip("/")
-        if not callback.startswith("https://"):
-            abort(503)
-        payload = {
-            "locale": "tr", "conversationId": ref, "basketId": ref, "currency": "TRY",
-            "price": total, "paidPrice": total, "paymentGroup": "PRODUCT", "enabledInstallments": [1],
-            "callbackUrl": callback + "/api/checkout/callback/" + ref,
-            "shippingAddress": shipping, "billingAddress": invoice_address,
-            "buyer": {"id": "sandbox" if sandbox else str(user["id"]), "name": name, "surname": surname, "email": email,
-                      "identityNumber": identity, "registrationAddress": address["address"],
-                      "city": address["city"], "country": "Turkey", "gsmNumber": address["phone"],
-                      "ip": "127.0.0.1" if sandbox else request.remote_addr},
-            "basketItems": [{"id": str(p["product_id"]), "name": f'{p["qty"]} × {p["name"]}',
-                             "itemType": "PHYSICAL", "category1": "Kozmetik",
-                             "price": f'{p["line_total"]:.2f}'} for p in lines]
+
+        insert_row = {
+            "id": ref,
+            "student_id": user["id"],
+            "mode": cfg[0],
+            "delivery": address,
+            "amount": total,
+            "items": lines,
         }
-        insert_row = {"id": ref, "student_id": user["id"], "mode": cfg[0],
-                      "delivery": address, "amount": total, "items": lines}
         if promo_code:
             insert_row["promo_code"] = promo_code
         if discount_cents:
             insert_row["discount_amount"] = f"{Decimal(discount_cents)/100:.2f}"
+        if points_used > 0:
+            insert_row["points_used"] = points_used
+            insert_row["points_discount"] = f"{Decimal(points_discount_cents)/100:.2f}"
+            insert_row["reward_client_id"] = reward_client_id
+            insert_row["points_state"] = "none"
+
         try:
             db.table(TABLE).insert(insert_row).execute()
         except Exception as exc:
@@ -583,6 +774,98 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                     abort(503)
             else:
                 abort(503)
+
+        # ── Path A: 100% reward-points order (₺0 card, skips iyzico) ──────────
+        if cents == 0 and points_used > 0:
+            if not sandbox:
+                try:
+                    commit_res = rewards.commit_points(reward_client_id, ref, points_used, order_number(ref))
+                except Exception:
+                    db.table(TABLE).update({"state": "failed"}).eq("id", ref).eq("state", "starting").execute()
+                    return jsonify(error="Ödül puanı servisi şu an yanıt vermiyor. Tekrar dene."), 503
+                if not commit_res.get("ok"):
+                    db.table(TABLE).update({"state": "failed"}).eq("id", ref).eq("state", "starting").execute()
+                    return jsonify(error="Yeterli ödül puanın yok."), 409
+                db.table(TABLE).update({"points_state": "committed"}).eq("id", ref).execute()
+
+            order_ref = db.rpc(
+                "complete_expert_payment",
+                {"p_id": ref, "p_payment": "POINTS-" + ref[:8], "p_amount": "0.00", "p_mode": cfg[0]},
+            ).execute().data
+            if not order_ref:
+                abort(503)
+            if promo_code:
+                try:
+                    promo = find("promo_codes", code=promo_code)
+                    if promo:
+                        db.table("promo_codes").update(
+                            {"uses_count": int(promo.get("uses_count") or 0) + 1}
+                        ).eq("id", promo["id"]).execute()
+                except Exception:
+                    app.logger.warning("Could not increment promo usage for %s", promo_code)
+            if not sandbox:
+                try:
+                    shipping = dict(address)
+                    inv = shipping.pop("billing", None)
+                    notify_user = dict(
+                        user,
+                        **shipping,
+                        paid_delivery=shipping,
+                        order_billing=inv,
+                        order_points_used=points_used,
+                        order_points_discount=points_discount_cents / 100,
+                    )
+                    sent = notify(order_ref, notify_user, lines, 0.0, sum(x["qty"] for x in lines))
+                    if isinstance(sent, dict):
+                        receipt = {k: bool((sent.get(k) or {}).get("ok")) for k in ("customer", "admin")}
+                        db.table(TABLE).update({"receipt_result": receipt}).eq("id", ref).execute()
+                except Exception:
+                    app.logger.warning("Points order receipt unavailable for %s", ref)
+            row = find(TABLE, id=ref)
+            return jsonify(present(row))
+
+        # ── Path B: Card or Split (Points + Card via iyzico) ──────────────────
+        if points_used > 0 and not sandbox:
+            try:
+                hold_res = rewards.hold_points(reward_client_id, ref, points_used)
+            except Exception:
+                db.table(TABLE).update({"state": "failed"}).eq("id", ref).eq("state", "starting").execute()
+                return jsonify(error="Ödül puanları şu an rezerve edilemedi. Puan kullanmadan devam edebilirsin."), 503
+            if not hold_res.get("ok"):
+                db.table(TABLE).update({"state": "failed"}).eq("id", ref).eq("state", "starting").execute()
+                return jsonify(error="Yeterli ödül puanın yok."), 409
+            db.table(TABLE).update({"points_state": "held"}).eq("id", ref).execute()
+
+        shipping_clean = {k: v for k, v in address.items() if k != "billing"}
+        name, surname = shipping_clean["name"].rsplit(None, 1)
+        shipping = {"address": shipping_clean["address"], "city": shipping_clean["city"], "country": "Turkey",
+                    "contactName": shipping_clean["name"]}
+        invoice_address = shipping
+        if billing:
+            invoice_address = {"address": billing["address"] + ", " + billing["district"],
+                               "city": billing["city"], "country": "Turkey", "contactName": billing["title"]}
+        callback = os.getenv("IYZICO_CALLBACK_BASE", "https://experts.shiningbrowsacademy.com").rstrip("/")
+        if not callback.startswith("https://"):
+            if points_used > 0 and not sandbox:
+                try:
+                    rewards.release_points(ref)
+                    db.table(TABLE).update({"points_state": "released", "state": "failed"}).eq("id", ref).execute()
+                except Exception:
+                    pass
+            abort(503)
+        payload = {
+            "locale": "tr", "conversationId": ref, "basketId": ref, "currency": "TRY",
+            "price": total, "paidPrice": total, "paymentGroup": "PRODUCT", "enabledInstallments": [1],
+            "callbackUrl": callback + "/api/checkout/callback/" + ref,
+            "shippingAddress": shipping, "billingAddress": invoice_address,
+            "buyer": {"id": "sandbox" if sandbox else str(user["id"]), "name": name, "surname": surname, "email": email,
+                      "identityNumber": identity, "registrationAddress": shipping_clean["address"],
+                      "city": shipping_clean["city"], "country": "Turkey", "gsmNumber": shipping_clean["phone"],
+                      "ip": "127.0.0.1" if sandbox else request.remote_addr},
+            "basketItems": [{"id": str(p["product_id"]), "name": f'{p["qty"]} × {p["name"]}',
+                             "itemType": "PHYSICAL", "category1": "Kozmetik",
+                             "price": f'{p["line_total"]:.2f}'} for p in lines]
+        }
         try:
             reply = provider(cfg, INIT, payload)
             url = reply["paymentPageUrl"]
@@ -592,17 +875,28 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                 "id", ref).eq("state", "starting").execute().data[0]
         except Exception:
             db.table(TABLE).update({"state": "failed"}).eq("id", ref).eq("state", "starting").execute()
+            if points_used > 0 and not sandbox:
+                try:
+                    res = rewards.release_points(ref)
+                    if res.get("ok"):
+                        db.table(TABLE).update({"points_state": "released"}).eq("id", ref).execute()
+                except Exception:
+                    app.logger.warning("Could not release held points after init failure for %s", ref)
             abort(502)
         return jsonify(present(row))
 
     def reconcile(row, *, release=False):
+        db = get_db()
         closed = row["state"] in ("failed", "expired")
-        if row["state"] == "paid" or (closed and not row.get("token")):
+        if row["state"] == "paid":
+            sync_row_points(db, row, "paid", order_number(row["order_id"]) if row.get("order_id") else None)
+            return row
+        if closed and not row.get("token"):
+            sync_row_points(db, row, row["state"])
             return row
         cfg = config()
         if not cfg or row["mode"] != cfg[0]:
             abort(503)
-        db = get_db()
         age = datetime.now(timezone.utc) - datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
         if row["token"]:
             try:
@@ -625,6 +919,7 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                                 row["id"], row["state"], state, result.get("paymentStatus"), result.get("fraudStatus"))
             # A late success may settle a closed checkout. Never reopen its payment URL.
             if closed and state != "paid":
+                sync_row_points(db, row, row["state"])
                 return find(TABLE, id=row["id"]) or row
             changes = verification_update(row, result, state, datetime.now(timezone.utc))
             if changes:
@@ -640,10 +935,14 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                                                     "page_url": None})
                            .eq("id", row["id"]).eq("student_id", row["student_id"])
                            .eq("state", "pending").is_("released_at", "null").execute().data)
-                return claimed[0] if claimed else find(TABLE, id=row["id"], student_id=row["student_id"])
+                released_row = claimed[0] if claimed else find(TABLE, id=row["id"], student_id=row["student_id"])
+                if released_row:
+                    sync_row_points(db, released_row, "released")
+                return released_row
             if state == "paid":
                 ref = db.rpc("complete_expert_payment", {"p_id": row["id"], "p_payment": str(result["paymentId"]),
                              "p_amount": row["amount"], "p_mode": cfg[0]}).execute().data
+                sync_row_points(db, row, "paid", order_number(ref) if ref else None)
                 if ref and row.get("promo_code"):
                     try:
                         promo = find("promo_codes", code=row["promo_code"])
@@ -658,7 +957,14 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                         user = find("shining_brows_student_database", id=row["student_id"])
                         shipping = dict(row["delivery"])
                         billing = shipping.pop("billing", None)
-                        user = dict(user, **shipping, paid_delivery=shipping, order_billing=billing)
+                        user = dict(
+                            user,
+                            **shipping,
+                            paid_delivery=shipping,
+                            order_billing=billing,
+                            order_points_used=int(row.get("points_used") or 0),
+                            order_points_discount=float(row.get("points_discount") or 0),
+                        )
                         sent = notify(ref, user, row["items"], float(row["amount"]), sum(x["qty"] for x in row["items"]))
                         if isinstance(sent, dict):
                             receipt = {k: bool((sent.get(k) or {}).get("ok")) for k in ("customer", "admin")}
@@ -674,6 +980,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         if changes["state"] == "failed":
             write = write.eq("decline_seen_at", row["decline_seen_at"]).eq("decline_payment_id", row["decline_payment_id"])
         write.execute()
+        if changes["state"] in ("failed", "expired"):
+            sync_row_points(db, row, changes["state"])
         return find(TABLE, id=row["id"])
 
     @api.post("/reconcile")
