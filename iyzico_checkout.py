@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from itsdangerous import URLSafeTimedSerializer, BadData
 import httpx
@@ -567,7 +567,8 @@ def register(app, get_student, get_db, can_price, notify, order_number):
         return jsonify(present(row))
 
     def reconcile(row, *, release=False):
-        if row["state"] in ("paid", "failed", "expired"):
+        closed = row["state"] in ("failed", "expired")
+        if row["state"] == "paid" or (closed and not row.get("token")):
             return row
         cfg = config()
         if not cfg or row["mode"] != cfg[0]:
@@ -587,9 +588,15 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                 app.logger.warning("Checkout reconcile unverified for %s: %s", row["id"], exc)
                 # A timeout or invalid signature cannot prove that no charge took place.
                 latest = find(TABLE, id=row["id"])
-                if latest and latest["state"] in ACTIVE:
+                if latest and latest["state"] != "paid":
                     latest["unverified"] = True
                 return latest or {**row, "unverified": True}
+            if state != row["state"] or closed:
+                app.logger.info("Checkout %s %s -> provider %s, status=%s fraud=%s",
+                                row["id"], row["state"], state, result.get("paymentStatus"), result.get("fraudStatus"))
+            # A late success may settle a closed checkout. Never reopen its payment URL.
+            if closed and state != "paid":
+                return find(TABLE, id=row["id"]) or row
             if release and row["state"] == "pending" and state == "pending":
                 # Never detach an authorization, 3DS flow, or ambiguous result.
                 if (result.get("paymentId") is not None or
@@ -622,9 +629,12 @@ def register(app, get_student, get_db, can_price, notify, order_number):
                         shipping = dict(row["delivery"])
                         billing = shipping.pop("billing", None)
                         user = dict(user, **shipping, paid_delivery=shipping, order_billing=billing)
-                        notify(ref, user, row["items"], float(row["amount"]), sum(x["qty"] for x in row["items"]))
+                        sent = notify(ref, user, row["items"], float(row["amount"]), sum(x["qty"] for x in row["items"]))
+                        if isinstance(sent, dict):
+                            receipt = {k: bool((sent.get(k) or {}).get("ok")) for k in ("customer", "admin")}
+                            db.table(TABLE).update({"receipt_result": receipt}).eq("id", row["id"]).execute()
                     except Exception:
-                        app.logger.warning("Paid order receipt unavailable")
+                        app.logger.warning("Paid order receipt unavailable for %s", row["id"])
                 return find(TABLE, id=row["id"])
         elif age > timedelta(minutes=2):
             state = "expired"
@@ -632,6 +642,27 @@ def register(app, get_student, get_db, can_price, notify, order_number):
             return row
         db.table(TABLE).update({"state": state}).eq("id", row["id"]).eq("state", row["state"]).execute()
         return find(TABLE, id=row["id"])
+
+    @api.post("/reconcile")
+    def scheduled_check():
+        try:
+            ticket = str(UUID(request.headers.get("X-Checkout-Ticket", "")))
+        except ValueError:
+            abort(403)
+        db = get_db()
+        ref = db.rpc("consume_checkout_ticket", {"p_ticket": ticket}).execute().data
+        if not ref:
+            abort(403)
+        row = find(TABLE, id=ref)
+        if not row or row["mode"] != "live" or not row.get("token"):
+            abort(404)
+        updated = reconcile(row)
+        result = "unverified" if updated.get("unverified") else updated["state"]
+        db.table(TABLE).update({"last_check_at": datetime.now(timezone.utc).isoformat(),
+                                "last_check_result": result}).eq("id", ref).execute()
+        if result == "unverified":
+            abort(503)
+        return "", 204
 
     @api.post("/callback/<uuid:ref>")
     def callback(ref):

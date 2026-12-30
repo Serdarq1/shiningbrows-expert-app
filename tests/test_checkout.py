@@ -144,6 +144,52 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(pay.payment_state(self.payment, {**self.data, "fraudStatus":0}), "review")
         self.assertEqual(pay.payment_state(self.payment, {**self.data, "fraudStatus":-1}), "failed")
 
+    @patch.object(pay, "provider")
+    def test_late_success_after_failure_and_expiry(self, provider):
+        row, _, _ = self.release_fixture()
+        provider.return_value = self.data
+        for prior in ("failed", "expired"):
+            row["state"] = prior
+            r = self.client.post("/api/checkout/callback/"+self.ref, data={"token":"xyz"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(provider.call_args.args[1], pay.DETAIL)
+            self.assertEqual(self.db.rpc.call_args.args[1]["p_payment"], "555")
+        self.assertEqual(self.db.rpc.call_count, 2)
+        row["state"] = "paid"
+        self.client.post("/api/checkout/callback/"+self.ref, data={"token":"xyz"})
+        self.assertEqual(provider.call_count, 2)
+
+    @patch.object(pay, "provider")
+    def test_no_reopen_on_late_failure_or_mismatch(self, provider):
+        row, _, _ = self.release_fixture()
+        row["state"] = "failed"
+        for response in (dict(self.data, paymentStatus="INIT"), dict(self.data, price=1),
+                         dict(self.data, fraudStatus=0), dict(self.data, paymentStatus="FAILURE")):
+            provider.return_value = response
+            self.client.post("/api/checkout/callback/"+self.ref, data={"token":"xyz"})
+        self.db.rpc.assert_not_called()
+        self.db.table.return_value.update.assert_not_called()
+
+    @patch.object(pay, "provider")
+    def test_ticket_and_replay(self, provider):
+        path = "/api/checkout/reconcile"
+        self.assertEqual(self.client.post(path).status_code, 403)
+        row, _, _ = self.release_fixture()
+        row.update(mode="live", state="failed")
+        headers = {"X-Checkout-Ticket": str(uuid4())}
+        provider.return_value = self.data
+        ticket, complete, spent = MagicMock(), MagicMock(), MagicMock()
+        ticket.execute.return_value.data = self.ref
+        complete.execute.return_value.data = "order"
+        spent.execute.return_value.data = None
+        self.db.rpc.side_effect = [ticket, complete, spent]
+        with patch.object(pay, "config", return_value=("live","demo","test")):
+            self.assertEqual(self.client.post(path, headers=headers).status_code, 204)
+            self.assertEqual(self.client.post(path, headers=headers).status_code, 403)
+        self.notify.assert_called_once()
+        provider.assert_called_once()
+        self.assertEqual(provider.call_args.args[1], pay.DETAIL)
+
     def test_forged_callback(self):
         self.db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data=[self.payment]
         r=self.client.post("/api/checkout/callback/"+self.ref,data={"token":"wrong"})
