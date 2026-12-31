@@ -22,7 +22,13 @@ class ShipmentTests(unittest.TestCase):
         self.addCleanup(p.stop)
         self.client = srv.app.test_client()
         self.db.table('orders').update.return_value.eq.return_value.execute.return_value.data = [
-            {'id': 'abc12345', 'status': 'shipped', 'student_id': 99}]
+            {
+                'id': 'abc12345',
+                'status': 'shipped',
+                'student_id': 99,
+                'items': [{'name': 'Kaş & Kirpik Vitamini', 'qty': 2}],
+            }
+        ]
         self.profile = self.db.table('shining_brows_student_database').select.return_value
         self.profile.eq.return_value.limit.return_value.execute.return_value.data = [
             {'name': 'Test', 'email': 'buyer@example.com'}]
@@ -35,6 +41,12 @@ class ShipmentTests(unittest.TestCase):
             query = query.eq.return_value
         query.execute.return_value.data = [{}]
         self.query = query
+        self.delivery_log = self.db.table('expert_delivery_notifications')
+        dquery = self.delivery_log.update.return_value
+        for _ in range(4):
+            dquery = dquery.eq.return_value
+        dquery.execute.return_value.data = [{}]
+        self.delivery_query = dquery
 
     def post(self, status='shipped'):
         return self.client.post('/api/orders/abc12345/status', json={'status': status})
@@ -50,9 +62,29 @@ class ShipmentTests(unittest.TestCase):
         self.prefs.eq.return_value.eq.assert_called_once_with('push', True)
         srv.send_resend_email.assert_called_once()
         self.assertEqual(srv.send_resend_email.call_args.args[0], 'buyer@example.com')
-        self.assertIn('SB-ABC12345', srv.send_resend_email.call_args.args[2])
+        html = srv.send_resend_email.call_args.args[2]
+        self.assertIn('SB-ABC12345', html)
+        self.assertIn('Kaş &amp; Kirpik Vitamini', html)
+        self.assertIn('Siparişlerimi Görüntüle', html)
         self.push.assert_called_once()
         self.assertEqual(self.push.call_args.args[0], ['ExpoPushToken[example123]'])
+
+    def test_delivered_sends_styled_email_and_push_once(self):
+        self.assertEqual(self.post('ulaşıldı').status_code, 200)
+        self.delivery_query.execute.return_value.data = []
+        self.post('delivered')
+        self.post('teslim edildi')
+        srv.send_resend_email.assert_called_once()
+        to_email, subject, html = srv.send_resend_email.call_args.args
+        self.assertEqual(to_email, 'buyer@example.com')
+        self.assertIn('Siparişiniz teslim edildi!', subject)
+        self.assertIn('SB-ABC12345', html)
+        self.assertIn('Teslim edildi', html)
+        self.assertIn('Kaş &amp; Kirpik Vitamini', html)
+        self.assertIn('Siparişlerimi Görüntüle', html)
+        self.push.assert_called_once()
+        self.assertEqual(self.push.call_args.args[1], 'Siparişin teslim edildi!')
+        self.assertEqual(self.push.call_args.args[3]['type'], 'order_delivered')
 
     def test_timeout_does_not_block_other_channel(self):
         srv.send_resend_email.side_effect = TimeoutError()
@@ -67,9 +99,12 @@ class ShipmentTests(unittest.TestCase):
         srv.send_resend_email.assert_called_once()
 
     def test_other_status_and_unauthorized(self):
-        self.post('delivered')
+        self.post('preparing')
+        self.post('cancelled')
         srv.get_current_student.return_value = {'id': 99, 'role': 'expert'}
         self.assertEqual(self.post().status_code, 403)
+        self.assertEqual(self.post('delivered').status_code, 403)
         self.log.update.assert_not_called()
+        self.delivery_log.update.assert_not_called()
         self.push.assert_not_called()
         srv.send_resend_email.assert_not_called()

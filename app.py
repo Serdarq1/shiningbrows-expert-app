@@ -1140,17 +1140,74 @@ ORDER_STATUS_MAP = {
 }
 
 
-def _shipment_delivery(channel, student_id, number, order_id):
+ORDER_STATUS_NOTIFICATIONS = {
+    "shipped": {
+        "table": "expert_shipment_notifications",
+        "template": "emails/order_shipped.html",
+        "subject": "Siparişiniz kargoya verildi! · {number}",
+        "push_title": "Siparişin kargoya verildi!",
+        "push_body": "{number} numaralı siparişini kargo firmasına teslim ettik.",
+        "push_type": "order_shipped",
+        "label": "Shipment",
+    },
+    "delivered": {
+        "table": "expert_delivery_notifications",
+        "template": "emails/order_delivered.html",
+        "subject": "Siparişiniz teslim edildi! · {number}",
+        "push_title": "Siparişin teslim edildi!",
+        "push_body": "{number} numaralı siparişin teslim edildi. Ürünlerini keyifle kullan!",
+        "push_type": "order_delivered",
+        "label": "Delivery",
+    },
+}
+
+
+def _extract_order_email_items(order: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw_items = order.get("items")
+    if isinstance(raw_items, list) and raw_items:
+        parsed = []
+        for entry in raw_items:
+            if isinstance(entry, dict) and entry.get("name"):
+                parsed.append({"name": str(entry["name"]), "qty": entry.get("qty")})
+        if parsed:
+            return parsed
+    text = str(order.get("order_text") or "").strip()
+    if not text:
+        return []
+    out = []
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        m = re.match(r"^(\d+)\s*[×xX]\s*(.+)$", clean)
+        if m:
+            out.append({"name": m.group(2).strip(), "qty": int(m.group(1))})
+        else:
+            out.append({"name": clean, "qty": None})
+    return out
+
+
+def _order_status_delivery(event, channel, student_id, order):
     """Return provider acceptance, not a claim of delivery to the device."""
+    spec = ORDER_STATUS_NOTIFICATIONS[event]
+    number = order["order_number"]
+    order_id = str(order["id"])
     if channel == "email":
         rows = (supabase.table("shining_brows_student_database").select("name,email")
                 .eq("id", student_id).limit(1).execute().data or [])
         email = (rows[0].get("email") or "").strip() if rows else ""
         if not email:
             return "skipped"
-        html = render_template("emails/order_shipped.html", number=number,
-                               name=rows[0].get("name"), logo_url=f"{APP_BASE_URL}/static/img/sb-logo.png")
-        result = send_resend_email(email, f"Siparişiniz kargoya verildi! · {number}", html)
+        html = render_template(
+            spec["template"],
+            number=number,
+            name=rows[0].get("name"),
+            items=_extract_order_email_items(order),
+            status_date=datetime.now(UTC).strftime("%d.%m.%Y %H:%M"),
+            cta_url=f"{APP_BASE_URL}/dashboard#urunler",
+            logo_url=f"{APP_BASE_URL}/static/img/sb-logo.png",
+        )
+        result = send_resend_email(email, spec["subject"].format(number=number), html)
         return "accepted" if result.get("ok") else "unconfirmed"
 
     from iyzico_checkout import EXPO_TOKEN_RE, send_expo_push
@@ -1159,21 +1216,27 @@ def _shipment_delivery(channel, student_id, number, order_id):
     token = rows[0].get("push_token") if rows else None
     if not isinstance(token, str) or not EXPO_TOKEN_RE.fullmatch(token):
         return "skipped"
-    sent, _, _ = send_expo_push([token], "Siparişin kargoya verildi!",
-                                f"{number} numaralı siparişini kargo firmasına teslim ettik.",
-                                {"type": "order_shipped", "orderId": str(order_id)})
+    sent, _, _ = send_expo_push(
+        [token],
+        spec["push_title"],
+        spec["push_body"].format(number=number),
+        {"type": spec["push_type"], "orderId": order_id},
+    )
     return "accepted" if sent == 1 else "unconfirmed"
 
 
-def notify_shipment(order):
+def notify_order_status(order, event):
+    spec = ORDER_STATUS_NOTIFICATIONS.get(event)
     student_id = order.get("student_id")
-    if student_id is None:
+    if not spec or student_id is None:
         return
     order_id = str(order["id"])
+    table_name = spec["table"]
+    label = spec["label"]
     for channel in ("email", "push"):
         try:
             def change_state(values, expected):
-                return (supabase.table("expert_shipment_notifications").update(values)
+                return (supabase.table(table_name).update(values)
                         .eq("order_id", order_id).eq("channel", channel)
                         .eq("student_id", student_id).eq("state", expected).execute().data)
 
@@ -1183,13 +1246,17 @@ def notify_shipment(order):
                 continue
             outcome = "unconfirmed"
             try:
-                outcome = _shipment_delivery(channel, student_id, order["order_number"], order_id)
+                outcome = _order_status_delivery(event, channel, student_id, order)
             finally:
                 change_state({"state": outcome}, "claimed")
             if outcome != "accepted":
-                app.logger.warning("Shipment %s %s for order %s", channel, outcome, order_id)
+                app.logger.warning("%s %s %s for order %s", label, channel, outcome, order_id)
         except Exception as exc:
-            app.logger.error("Shipment %s error for order %s (%s)", channel, order_id, type(exc).__name__)
+            app.logger.error("%s %s error for order %s (%s)", label, channel, order_id, type(exc).__name__)
+
+
+def notify_shipment(order):
+    notify_order_status(order, "shipped")
 
 
 @app.route("/api/orders/<order_id>/status", methods=["POST"])
@@ -1221,8 +1288,8 @@ def api_order_update_status(order_id: str) -> Any:
             return jsonify({"error": "Sipariş bulunamadı."}), 404
         row = dict(updated[0])
         row["order_number"] = format_order_number(row.get("id"))
-        if normalized == "shipped":
-            notify_shipment(row)
+        if normalized in ORDER_STATUS_NOTIFICATIONS:
+            notify_order_status(row, normalized)
         return jsonify(row), 200
     except Exception as exc:
         print("Order status update failed:", exc)
