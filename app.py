@@ -1045,6 +1045,27 @@ def notify_invoice_sms(number, invoice, paid):
         return False
 
 
+def _order_app_url(order_id: Any = None) -> str:
+    raw = str(order_id or "").strip()
+    if raw and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw):
+        return f"{APP_BASE_URL}/app/orders?orderId={raw}"
+    return f"{APP_BASE_URL}/app/orders"
+
+
+@app.route("/app/orders", methods=["GET"])
+def open_app_orders() -> Any:
+    raw = str(request.args.get("orderId") or "").strip()
+    if raw and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw):
+        deep_link = f"shiningbrows://history?orderId={raw}"
+    else:
+        deep_link = "shiningbrows://history"
+    return render_template(
+        "open_app.html",
+        deep_link=deep_link,
+        logo_url=f"{APP_BASE_URL}/static/img/sb-logo.png",
+    )
+
+
 def send_order_emails(
     order_id: Any,
     student: Dict[str, Any],
@@ -1083,7 +1104,7 @@ def send_order_emails(
             "subtotal_text": format_try(display_subtotal),
             "total_text": format_try(subtotal),
             "total_qty": total_qty,
-            "cta_url": f"{APP_BASE_URL}/dashboard#urunler",
+            "cta_url": _order_app_url(order_id),
             "logo_url": f"{APP_BASE_URL}/static/img/sb-logo.png",
         }
     except Exception as exc:
@@ -1204,7 +1225,7 @@ def _order_status_delivery(event, channel, student_id, order):
             name=rows[0].get("name"),
             items=_extract_order_email_items(order),
             status_date=datetime.now(UTC).strftime("%d.%m.%Y %H:%M"),
-            cta_url=f"{APP_BASE_URL}/dashboard#urunler",
+            cta_url=_order_app_url(order_id),
             logo_url=f"{APP_BASE_URL}/static/img/sb-logo.png",
         )
         result = send_resend_email(email, spec["subject"].format(number=number), html)

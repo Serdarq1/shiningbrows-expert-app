@@ -66,6 +66,8 @@ class ShipmentTests(unittest.TestCase):
         self.assertIn('SB-ABC12345', html)
         self.assertIn('Kaş &amp; Kirpik Vitamini', html)
         self.assertIn('Siparişlerimi Görüntüle', html)
+        self.assertIn('/app/orders?orderId=abc12345', html)
+        self.assertNotIn('/dashboard#urunler', html)
         self.push.assert_called_once()
         self.assertEqual(self.push.call_args.args[0], ['ExpoPushToken[example123]'])
 
@@ -82,6 +84,8 @@ class ShipmentTests(unittest.TestCase):
         self.assertIn('Teslim edildi', html)
         self.assertIn('Kaş &amp; Kirpik Vitamini', html)
         self.assertIn('Siparişlerimi Görüntüle', html)
+        self.assertIn('/app/orders?orderId=abc12345', html)
+        self.assertNotIn('/dashboard#urunler', html)
         self.push.assert_called_once()
         self.assertEqual(self.push.call_args.args[1], 'Siparişin teslim edildi!')
         self.assertEqual(self.push.call_args.args[3]['type'], 'order_delivered')
@@ -108,3 +112,17 @@ class ShipmentTests(unittest.TestCase):
         self.delivery_log.update.assert_not_called()
         self.push.assert_not_called()
         srv.send_resend_email.assert_not_called()
+
+    def test_open_app_orders_launcher_and_sanitization(self):
+        r = self.client.get('/app/orders?orderId=abc12345')
+        self.assertEqual(r.status_code, 200)
+        body = r.get_data(as_text=True)
+        self.assertIn('shiningbrows://history?orderId=abc12345', body)
+        self.assertIn('apps.apple.com/app/id6758101995', body)
+        self.assertIn('com.shiningbrowsacademy.experts', body)
+
+        bad = self.client.get('/app/orders?orderId=%22%3E%3Cscript%3Ealert(1)%3C/script%3E')
+        self.assertEqual(bad.status_code, 200)
+        bad_body = bad.get_data(as_text=True)
+        self.assertIn('"shiningbrows://history"', bad_body)
+        self.assertNotIn('alert(1)', bad_body)
