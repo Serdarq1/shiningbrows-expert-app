@@ -1047,3 +1047,7 @@ class CheckoutTests(unittest.TestCase):
             self.assertIn("500 Puan", split_html)
             self.assertIn("2.001,00 ₺", split_html)
             self.assertNotIn("mail-order", split_html.lower())
+            if tpl_name == "order_admin.html":
+                self.assertIn("1 adet &middot; Birim: 2.501,00 ₺", split_html)
+                self.assertIn("padding-right:16px", split_html)
+                self.assertIn("padding-left:16px", split_html)
